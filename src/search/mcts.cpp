@@ -217,9 +217,12 @@ static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMo
     // Start the clock before root PVS-prior generation. Those searches are
     // part of MCTS work and must consume the same budget as simulations.
     const i64 began = now_ms();
-    // MCTS receives 20% of the optimum move budget for its strategic overview.
+    // Keep the PUCT sidecar small in clocked games: Alpha-Beta remains
+    // the primary search and must retain the overwhelming share of the budget.
+    // In bullet, cap this pre-search at 40 ms; in longer controls it scales
+    // gently but never consumes more than 10% of OptimumTime.
     const i64 budget = timeLimited
-        ? std::max<i64>(1, OptimumTime / 5)
+        ? std::max<i64>(1, std::min<i64>(40, OptimumTime / 10))
         : 25;
     const i64 deadline = began + budget;
     mcts_expand(
@@ -416,14 +419,41 @@ void start_search() {
 
     SearchComplexity = estimate_root_complexity(RootPos, rms);
 
-    const int mctsBudget = choose_mcts_budget(
+    int mctsBudget = choose_mcts_budget(
         RootPos, rootFeatures, SearchComplexity, OptMCTSSimulations
     );
+
+    // Clock-aware mode selection. Pure PVS/Alpha-Beta is the panic mode;
+    // PUCT is only a small strategic sidecar when the clock can afford it.
+    // Leela policy inference is deliberately not selected here yet: the
+    // ONNX loader still lacks the verified chess encoder and policy mapping.
+    const char* adaptiveMode = "AB";
+    if (OptUseMCTS && mctsBudget > 0) {
+        if (UseTime && OptAdaptiveTime) {
+            const bool clockPanic = LIM.timeGiven && LIM.time[us] <= 3000;
+            const bool tooLittleMoveTime = OptimumTime < 80;
+            if (clockPanic || tooLittleMoveTime) {
+                mctsBudget = 0;
+            } else {
+                // Preserve most of the move for the main Alpha-Beta search.
+                const double timeScale = std::clamp(
+                    (double)(OptimumTime - 80) / 320.0, 0.0, 1.0
+                );
+                mctsBudget = (int)std::lround(mctsBudget * timeScale);
+            }
+        }
+        if (mctsBudget > 0) adaptiveMode = "PUCT+AB";
+    }
+
+    if (OptDebug && UseTime) {
+        printf("info string adaptive mode %s optimum_ms %lld max_ms %lld clock_ms %lld complexity %.3f\n",
+            adaptiveMode, (long long)OptimumTime, (long long)MaximumTime,
+            (long long)(LIM.timeGiven ? LIM.time[us] : 0), SearchComplexity);
+    }
     if (OptUseMCTS && mctsBudget > 0) {
         if (!QuietSearchOutput)
-            printf("info string StockZero adaptive PUCT: complexity %.2f, simulations %d/%d\n",
-                SearchComplexity, mctsBudget, OptMCTSSimulations);
-        //gang gang hahahahah
+            printf("info string StockZero adaptive PUCT: mode %s complexity %.2f, simulations %d/%d\n",
+                adaptiveMode, SearchComplexity, mctsBudget, OptMCTSSimulations);
         run_root_mcts(RootPos, rms, mctsBudget, UseTime);
     }
     while ((int)Threads.size() < OptThreads) Threads.emplace_back(new Thread((int)Threads.size()));
