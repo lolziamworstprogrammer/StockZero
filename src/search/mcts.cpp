@@ -241,7 +241,7 @@ static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMo
         MCTSNode* node = &root;
         int ply = 0;
 
-        while (node->expanded && node->unexpanded.empty() && !node->children.empty() && ply < 64) {
+        while (node->expanded && node->unexpanded.empty() && !node->children.empty() && ply < 17) {
             const double sign = node->side == rootSide ? 1.0 : -1.0;
             const double rootN = std::sqrt((double)std::max(1, node->visits));
             const double mean = node->visits
@@ -271,7 +271,7 @@ static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMo
         if (sim.is_draw(ply)) {
             value = 0.0;
         }
-        else if (ply >= 64) {
+        else if (ply >= 17) {
             value = mcts_leaf_value(*leafWorker, sim, rootSide, ply, 3);
         }
         else {
