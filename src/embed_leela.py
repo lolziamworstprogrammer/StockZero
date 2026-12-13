@@ -17,7 +17,7 @@ def main():
         f.write('extern "C" const unsigned char leela_blob[] =\n')
         for start in range(0, len(data), 64):
             f.write('"')
-            f.write("".join(f"\\\\{byte:03o}" for byte in data[start:start + 64]))
+            f.write("".join(f"\\{byte:03o}" for byte in data[start:start + 64]))
             f.write('"\n')
         f.write(";\n")
     print(f"Embedded source generated: {output} ({len(data):,} model bytes)")
