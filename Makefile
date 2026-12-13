@@ -44,6 +44,13 @@ endif
 
 all: engine
 
+.PHONY: FORCE
+FORCE:
+
+# The modular sources are canonical; regenerate the amalgamated translation unit on every build.
+engine.cpp: FORCE
+	python src/amalgamate.py
+
 fathom_tbprobe.o: fathom/tbprobe.c
 	$(CC) -O3 $(ARCH) -flto -Ifathom -c $< -o $@
 
