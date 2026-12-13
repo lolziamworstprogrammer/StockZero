@@ -279,6 +279,9 @@ void uci_loop() {
                 "option name AdaptiveMCTS type check default true\n"
                 "option name MCTSSimulations type spin default 256 min 0 max 100000\n"
                 "option name Clear Hash type button\n", OptEvalFile.c_str());
+#ifdef USE_LEELA
+            printf("option name UseLeela type check default false\noption name LeelaFile type string default model.onnx\n");
+#endif
             puts("uciok");
         }
         else if (tok == "isready") puts("readyok");
@@ -308,6 +311,24 @@ void uci_loop() {
             else if (name == "SyzygyPath") { OptSyzPath = val; init_syzygy(); }
             else if (name == "EvalFile") { OptEvalFile = val; load_nnue(); }
             else if (name == "AllowExperimentalNet") { OptAllowV16 = val == "true"; load_nnue(); }
+#ifdef USE_LEELA
+            else if (name == "LeelaFile") {
+                LeelaDNN::OptLeelaFile = val;
+                if (LeelaDNN::OptUseLeela) {
+                    if (LeelaDNN::load(LeelaDNN::OptLeelaFile))
+                        printf("info string Leela ONNX loaded: %s\\n", LeelaDNN::OptLeelaFile.c_str());
+                    else printf("info string Leela load failed: %s\\n", LeelaDNN::lastError.c_str());
+                }
+            }
+            else if (name == "UseLeela") {
+                LeelaDNN::OptUseLeela = val == "true";
+                if (LeelaDNN::OptUseLeela) {
+                    if (LeelaDNN::load(LeelaDNN::OptLeelaFile))
+                        printf("info string Leela ONNX loaded: %s\\n", LeelaDNN::OptLeelaFile.c_str());
+                    else printf("info string Leela load failed: %s\\n", LeelaDNN::lastError.c_str());
+                }
+            }
+#endif
             else if (name == "UseMCTS") OptUseMCTS = val == "true";
             else if (name == "AdaptiveMCTS") OptAdaptiveMCTS = val == "true";
             else if (name == "MCTSSimulations") OptMCTSSimulations = std::clamp(I(), 0, 100000);
