@@ -1,56 +1,22 @@
-# Optional Leela ONNX loader
+# Optional Leela ONNX loader and embedding
 
-This is the first integration step: load an ONNX network with OpenCV DNN and
-verify its policy/WDL outputs. It does **not** yet encode a chess position or
-feed Leela scores into alpha-beta/MCTS.
+Build with USE_LEELA=1 for an external model, or USE_LEELA=1 EMBED_L=1 to compile LEELA_NET (default model.onnx) into the executable.
 
-## Build (MSYS2 UCRT64)
+To embed both StockZero NNUE and Leela:
 
-Install the MinGW UCRT64 OpenCV and zlib packages if they are not already
-installed. The OpenCV pkg-config package name used by this Makefile is
-`opencv5`.
+    make clean
+    make EMBED=1 EMBED_L=1 USE_LEELA=1
 
-From the repository root in the UCRT64 shell:
+To select another uncompressed ONNX file, set LEELA_NET=path/to/model.onnx. The generated C++ byte array is compiled into the executable, so the model file is not needed at runtime. External .onnx and .onnx.gz loading remains supported. EMBED_L currently expects an uncompressed ONNX source file.
 
-```sh
-make clean
-make USE_LEELA=1
-```
+With EMBED_L=1, the default LeelaFile is <embedded>. Setting LeelaFile to an external .onnx or .onnx.gz file overrides the embedded model for that session.
 
-The Leela-enabled build links OpenCV dynamically. Run it from the UCRT64
-environment so the OpenCV DLL directory is on PATH.
+Test using UCI:
 
-## Test the model
+    uci
+    isready
+    setoption name UseLeela value true
+    leelatest
+    quit
 
-With `model.onnx` in the working directory:
-
-```text
-uci
-isready
-setoption name LeelaFile value model.onnx
-setoption name UseLeela value true
-leelatest
-quit
-```
-
-For a gzip-compressed model, use its path instead:
-
-```text
-setoption name LeelaFile value model.onnx.gz
-```
-
-A successful smoke test reports a policy output of 1858 entries and a WDL
-output containing three finite float values.
-
-The model loader accepts either a normal ONNX file or a gzip-compressed ONNX
-file. Gzip data is decompressed into memory and passed to OpenCV; no temporary
-extracted file is created.
-
-## Important current limitation
-
-The smoke test uses a zero-filled tensor with shape `[1, 112, 8, 8]`. This
-only tests model loading, input binding, inference, and output dimensions.
-It is **not** a valid chess-position encoding. Do not enable Leela as a search
-evaluator yet. The exact input-plane format, history/repetition planes, and
-the official 1858-move policy mapping must be implemented and tested before
-connecting network outputs to move ordering or search values.
+Important: the current smoke test still uses a zero-filled [1,112,8,8] tensor. This checks loading and inference only; it is not a valid chess-position encoding, and Leela is not yet connected to search or move ordering. Exact input-plane history semantics and the official 1858-move policy mapping still need implementation and tests.
