@@ -8,6 +8,8 @@ namespace LeelaDNN {
     static std::string loadedPath;
     static std::string lastError;
     static std::mutex mutex;
+    static std::string OptLeelaFile = "model.onnx";
+    static bool OptUseLeela = false;
 
     static bool read_model_bytes(const std::string& path, std::vector<unsigned char>& bytes) {
         bytes.clear();
@@ -85,6 +87,11 @@ namespace LeelaDNN {
             net.forward(outputs, std::vector<cv::String>{"/output/policy", "/output/wdl"});
             if (outputs.size() != 2 || outputs[0].empty() || outputs[1].empty()) {
                 lastError = "model did not return policy and WDL outputs"; return false;
+            }
+            cv::Mat policy = outputs[0].isContinuous() ? outputs[0] : outputs[0].clone();
+            const float* policyData = policy.ptr<float>();
+            for (size_t i = 0; i < policy.total(); ++i) if (!std::isfinite(policyData[i])) {
+                lastError = "policy output contains non-finite values"; return false;
             }
             policyShape.assign(outputs[0].size.p, outputs[0].size.p + outputs[0].dims);
             wdlShape.assign(outputs[1].size.p, outputs[1].size.p + outputs[1].dims);
