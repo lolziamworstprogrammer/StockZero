@@ -36,6 +36,11 @@
 #include <string>
 #include <thread>
 #include <vector>
+#ifdef USE_LEELA
+#include <opencv2/dnn.hpp>
+#include <zlib.h>
+#include <mutex>
+#endif
 #ifdef _WIN32
 #include <windows.h>
 #else
