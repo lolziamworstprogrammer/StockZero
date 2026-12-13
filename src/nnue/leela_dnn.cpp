@@ -8,11 +8,22 @@ namespace LeelaDNN {
     static std::string loadedPath;
     static std::string lastError;
     static std::mutex mutex;
+#ifdef EMBED_LEELA
+    static std::string OptLeelaFile = "<embedded>";
+#else
     static std::string OptLeelaFile = "model.onnx";
+#endif
     static bool OptUseLeela = false;
 
     static bool read_model_bytes(const std::string& path, std::vector<unsigned char>& bytes) {
         bytes.clear();
+#ifdef EMBED_LEELA
+        if (path == "<embedded>") {
+            if (!leela_blob_size) { lastError = "embedded Leela model is empty"; return false; }
+            bytes.assign(leela_blob, leela_blob + (size_t)leela_blob_size);
+            return true;
+        }
+#endif
         const bool gzip = path.size() >= 3 && path.substr(path.size() - 3) == ".gz";
         if (gzip) {
             gzFile file = gzopen(path.c_str(), "rb");
