@@ -3,6 +3,7 @@
 #ifdef USE_LEELA
 namespace LeelaDNN {
     bool evaluate_position(const Position&, std::vector<float>&, float&);
+    bool enabled();
 }
 #endif
 
@@ -260,8 +261,8 @@ static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMo
 
     const i64 began = now_ms();
     const i64 budget = timeLimited
-        ? std::max<i64>(1, std::min<i64>(40, OptimumTime / 10))
-        : 25;
+        ? std::max<i64>(1, std::min<i64>(160, OptimumTime / 4))
+        : 250;
     const i64 deadline = began + budget;
     mcts_expand(root, sim, true, rootMoves, *leafWorker, rootSide, deadline);
     int completed = 0;
@@ -441,11 +442,16 @@ void start_search() {
     int mctsBudget = choose_mcts_budget(
         RootPos, rootFeatures, SearchComplexity, OptMCTSSimulations
     );
+#ifdef USE_LEELA
+    // A single CPU Leela inference is relatively expensive; avoid starting the
+    // sidecar when the remaining move budget cannot cover useful tree work.
+    if (LeelaDNN::enabled() && UseTime && OptimumTime < 320)
+        mctsBudget = 0;
+#endif
 
     // Clock-aware mode selection. Pure PVS/Alpha-Beta is the panic mode;
     // PUCT is only a small strategic sidecar when the clock can afford it.
-    // Leela policy inference is deliberately not selected here yet: the
-    // ONNX loader still lacks the verified chess encoder and policy mapping.
+    // When enabled, Leela policy/WDL supplies MCTS priors and leaf values.
     const char* adaptiveMode = "AB";
     if (OptUseMCTS && mctsBudget > 0) {
         if (UseTime && OptAdaptiveTime) {
