@@ -72,7 +72,6 @@ static int mcts_policy_index(Move m) {
         return a != b && (df == 0 || dr == 0 || df == dr ||
             (df == 1 && dr == 2) || (df == 2 && dr == 1));
     };
-
     int base = 0;
     for (int s = 0; s < from; ++s)
         for (int t = 0; t < 64; ++t)
@@ -81,8 +80,6 @@ static int mcts_policy_index(Move m) {
         if (baseMove(from, t)) ++base;
     if (!baseMove(from, to)) return -1;
 
-    // The first 1,792 channels are ordered by source then destination square.
-    // The final channels encode queen, rook and bishop promotions.
     if (mtype(m) != PROMO || mpromo(m) == KNIGHT)
         return base;
 
@@ -103,16 +100,11 @@ static int mcts_policy_index(Move m) {
 }
 
 static void mcts_expand(
-    MCTSNode& node,
-    Position& pos,
-    bool root,
-    const std::vector<RootMove>& rootMoves,
-    Thread& worker,
-    int rootSide,
-    i64 deadline = 0
+    MCTSNode& node, Position& pos, bool root,
+    const std::vector<RootMove>& rootMoves, Thread& worker,
+    int rootSide, i64 deadline = 0
 ) {
     node.expanded = true;
-
 #ifdef USE_LEELA
     {
         std::vector<float> policy;
@@ -120,7 +112,6 @@ static void mcts_expand(
         if (LeelaDNN::evaluate_position(pos, policy, wdlValue) && policy.size() == 1858) {
             node.evalValue = pos.side == rootSide ? wdlValue : -wdlValue;
             node.hasEval = true;
-
             std::vector<Move> legalMoves;
             if (root) {
                 legalMoves.reserve(rootMoves.size());
@@ -135,7 +126,7 @@ static void mcts_expand(
 
             std::vector<std::pair<Move, float>> moves;
             moves.reserve(legalMoves.size());
-            float maxLogit = -std::numeric_limits<float>::infinity();
+            float maxLogit = -1.0e30f;
             for (Move move : legalMoves) {
                 const int pi = mcts_policy_index(move);
                 if (pi < 0 || pi >= (int)policy.size()) continue;
@@ -143,8 +134,9 @@ static void mcts_expand(
                 moves.emplace_back(move, policy[pi]);
             }
 
-            double total = 0.0;
-            if (!moves.empty()) {
+            // Never silently discard a legal move if a policy index is invalid.
+            if (!moves.empty() && moves.size() == legalMoves.size()) {
+                double total = 0.0;
                 for (auto& entry : moves) {
                     entry.second = std::exp(std::clamp(entry.second - maxLogit, -40.0f, 0.0f));
                     total += entry.second;
@@ -157,7 +149,7 @@ static void mcts_expand(
                         node.unexpanded.size(), node.evalValue);
                 return;
             }
-            node.hasEval = false; // terminal positions use the existing QSearch path
+            node.hasEval = false;
         }
     }
 #endif
@@ -166,18 +158,14 @@ static void mcts_expand(
         std::vector<std::pair<Move, float>> moves;
         std::vector<double> scores(rootMoves.size(), 0.0);
         std::vector<size_t> candidateOrder(rootMoves.size());
-
-        // Fallback root priors: NNUE scores for every legal move, shallow PVS for the best three.
         for (size_t i = 0; i < rootMoves.size(); ++i) {
             worker.pos.copy_from(pos);
             worker.pos.do_move(rootMoves[i].move);
             scores[i] = -(double)worker.pos.evaluate() * 100.0 / PAWN_CP;
             candidateOrder[i] = i;
         }
-
         std::stable_sort(candidateOrder.begin(), candidateOrder.end(),
             [&](size_t a, size_t b) { return scores[a] > scores[b]; });
-
         const size_t candidateCount = std::min<size_t>(rootMoves.size(), 3);
         size_t pvsScored = 0;
         for (size_t j = 0; j < candidateCount; ++j) {
@@ -187,7 +175,6 @@ static void mcts_expand(
             scores[index] = mcts_pvs_prior(worker, pos, rootMoves[index].move, 2);
             ++pvsScored;
         }
-
         const double maxScore = *std::max_element(scores.begin(), scores.end());
         double total = 0.0;
         for (size_t i = 0; i < rootMoves.size(); ++i) {
@@ -198,7 +185,6 @@ static void mcts_expand(
         }
         if (total > 0.0)
             for (auto& entry : moves) entry.second = (float)(entry.second / total);
-
         if (!QuietSearchOutput)
             printf("info string StockZero MCTS fallback priors: NNUE %zu moves, PVS %zu/%zu candidates\n",
                 rootMoves.size(), pvsScored, candidateCount);
@@ -253,16 +239,22 @@ static double mcts_leaf_value(
     if (hit && cached.score != NONE && cached.bound == B_EXACT) {
         qscore = cached.score;
     } else {
-        qscore = worker.qstatic void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMoves,
+        qscore = worker.qsearch<true>(-INF, INF, ply, true);
+        if (Stop.load(std::memory_order_relaxed)) return 0.0;
+    }
+    double cp = (double)qscore * 100.0 / PAWN_CP;
+    if (pos.side != rootSide) cp = -cp;
+    return std::tanh(cp / 650.0);
+}
+
+static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMoves,
     int simulations, bool timeLimited) {
     if (simulations <= 0 || rootMoves.size() < 2) return;
     const int rootSide = rootPos.side;
     MCTSNode root;
     root.side = rootSide;
     root.key = rootPos.key();
-
-    // Preserve the full move history: Leela's 112 planes include up to eight positions.
-    Position sim = rootPos;
+    Position sim = rootPos; // retain the full history for Leela's input planes
     std::deque<MCTSNode> nodeArena;
     static std::unique_ptr<Thread> leafWorker = std::make_unique<Thread>(1);
 
@@ -279,8 +271,6 @@ static double mcts_leaf_value(
         MCTSNode* node = &root;
         int ply = 0;
 
-        // Progressive widening expands high-prior moves gradually while PUCT
-        // can already revisit promising children.
         while (node->expanded && ply < 17) {
             const int wideningLimit = std::max(1, (int)(1.5 * std::sqrt((double)node->visits + 1.0)));
             const bool canExpand = !node->unexpanded.empty() &&
@@ -293,14 +283,12 @@ static double mcts_leaf_value(
             const double rootN = std::sqrt((double)node->visits + 1.0);
             MCTSNode* best = nullptr;
             double bestScore = -1e100;
-
             for (MCTSNode* child : node->children) {
                 const double qRoot = child->visits
                     ? child->valueSum / child->visits
                     : parentMean - sign * 0.12;
-                const double q = sign * qRoot;
                 const double u = cpuct * child->prior * rootN / (1.0 + child->visits);
-                const double score = q + u;
+                const double score = sign * qRoot + u;
                 if (score > bestScore) { bestScore = score; best = child; }
             }
             if (!best) break;
