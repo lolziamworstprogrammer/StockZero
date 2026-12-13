@@ -395,12 +395,19 @@ void uci_loop() {
 
 #ifdef USE_LEELA
         else if (tok == "leelatest") {
-            std::vector<int> policyShape, wdlShape;
-            std::vector<float> wdl;
-            if (LeelaDNN::smoke_test(policyShape, wdlShape, wdl))
-                printf("info string Leela inference PASS policy=%d WDL=%g,%g,%g\n",
-                    policyShape.empty() ? 0 : policyShape.back(), wdl[0], wdl[1], wdl[2]);
-            else printf("info string Leela inference FAIL: %s\n", LeelaDNN::lastError.c_str());
+            std::vector<float> policy;
+            float value = 0.0f;
+            if (LeelaDNN::evaluate_position(RootPos, policy, value))
+                printf("info string Leela position inference PASS policy=%zu WDL-value=%+.4f\\n",
+                    policy.size(), value);
+            else {
+                std::vector<int> policyShape, wdlShape;
+                std::vector<float> wdl;
+                if (LeelaDNN::smoke_test(policyShape, wdlShape, wdl))
+                    printf("info string Leela model smoke-test PASS policy=%d WDL=%g,%g,%g (set UseLeela true to test a chess position)\\n",
+                        policyShape.empty() ? 0 : policyShape.back(), wdl[0], wdl[1], wdl[2]);
+                else printf("info string Leela inference FAIL: %s\\n", LeelaDNN::lastError.c_str());
+            }
         }
 #endif
         else if (tok == "perft") { int d = 1; is >> d; i64 t0 = now_ms(); U64 n = perft(RootPos, d); i64 el = std::max<i64>(1, now_ms() - t0); printf("nodes %llu time %lld nps %lld\n", (unsigned long long)n, (long long)el, (long long)(n * 1000 / el)); }
