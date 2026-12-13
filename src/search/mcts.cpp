@@ -4,6 +4,7 @@ struct MCTSNode {
     MCTSNode* parent = nullptr;
     Move move = 0;
     int side = WHITE;
+    U64 key = 0;
     int visits = 0;
     double valueSum = 0.0; // always from the root side's perspective
     double valueSqSum = 0.0;
@@ -173,28 +174,27 @@ static double mcts_leaf_value(
     int ply,
     int depth
 ) {
-    // MCTS may evaluate hundreds of leaves per move. Running a depth-3 PVS
-    // search at every leaf turns the tree into hundreds of miniature searches.
-    // Use the incremental NNUE evaluation directly; only generate legal moves
-    // in check, where we must distinguish checkmate from an ordinary leaf.
-    (void)worker;
+    // Reuse exact TT results; otherwise run full-window QSearch and publish
+    // only depth-zero QSearch bounds, never raw static NNUE scores.
     (void)depth;
 
     if (pos.is_draw(ply))
         return 0.0;
 
-    // Detect every terminal position, not only checkmate. A stalemate is
-    // also terminal and must score as a draw rather than receiving an NNUE
-    // evaluation that may incorrectly reward the side with extra material.
-    if (!has_legal_move(pos)) {
-        if (!pos.in_check())
-            return 0.0;
-        return pos.side == rootSide ? -1.0 : 1.0;
+    // QSearch detects checkmate and stalemate without a separate full move scan.
+    worker.pos.copy_from(pos);
+    TTData cached;
+    const U64 key = pos.key();
+    const bool hit = TT.probe(TT.at(key), key, ply, cached);
+    Value qscore;
+    if (hit && cached.score != NONE && cached.bound == B_EXACT) {
+        qscore = cached.score;
+    } else {
+        qscore = worker.qsearch<true>(-INF, INF, ply, true);
+        if (Stop.load(std::memory_order_relaxed)) return 0.0;
     }
-
-    double cp = (double)pos.evaluate() * 100.0 / PAWN_CP;
-    if (pos.side != rootSide)
-        cp = -cp;
+    double cp = (double)qscore * 100.0 / PAWN_CP;
+    if (pos.side != rootSide) cp = -cp;
     return std::tanh(cp / 650.0);
 }
 
@@ -205,6 +205,7 @@ static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMo
     std::mt19937_64 rng(rootPos.key() ^ (U64)simulations ^ 0x53544F434B5A4552ULL);
     MCTSNode root;
     root.side = rootSide;
+    root.key = rootPos.key();
     Position sim(1024);
     sim.copy_from(rootPos);
     std::deque<MCTSNode> nodeArena;
@@ -216,11 +217,9 @@ static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMo
     // Start the clock before root PVS-prior generation. Those searches are
     // part of MCTS work and must consume the same budget as simulations.
     const i64 began = now_ms();
-    // Reserve at most 10% of the clock for MCTS. Fixed-depth/infinite
-    // searches still get a small hard startup budget instead of unbounded
-    // MCTS work before iterative-deepening PVS begins.
+    // MCTS receives 20% of the optimum move budget for its strategic overview.
     const i64 budget = timeLimited
-        ? std::max<i64>(1, MaximumTime / 10)
+        ? std::max<i64>(1, OptimumTime / 5)
         : 25;
     const i64 deadline = began + budget;
     mcts_expand(
@@ -302,6 +301,7 @@ static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMo
                 childRaw->parent = node;
                 childRaw->move = m;
                 childRaw->side = sim.side;
+                childRaw->key = sim.key();
                 childRaw->prior = prior;
                 node->children.emplace_back(childRaw);
                 node = childRaw;
@@ -321,6 +321,16 @@ static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMo
         for (int undo = 0; undo < ply; ++undo)
             sim.undo_move();
     }
+
+    // Publish the most-visited child for every explored position as an advisory hint.
+    auto publish_hint = [](const MCTSNode& node) {
+        const MCTSNode* best = nullptr;
+        for (const MCTSNode* child : node.children)
+            if (!best || child->visits > best->visits) best = child;
+        if (best && node.key) mcts_hint_store(node.key, best->move);
+    };
+    publish_hint(root);
+    for (const MCTSNode& node : nodeArena) publish_hint(node);
 
     if (root.children.empty()) return;
 
@@ -369,6 +379,7 @@ void setup_time(int us) {
 
 void start_search() {
     Stop = false; TT.gen++; TBHits = 0;
+    mcts_hint_clear();
     int us = RootPos.side;
     std::vector<RootMove> rms;
     {
