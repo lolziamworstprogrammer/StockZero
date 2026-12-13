@@ -572,6 +572,7 @@ void Thread::print_info(int depth) {
         for (Move m : rm.pv) s += " " + move_str(m);
         puts(s.c_str());
     }
+    if (OptDebug) {
     printf("info string searchstats depth %d nodes %llu moves %llu avg_moves_per_node %.3f beta_cutoffs %llu first_move_cutoffs %llu first_move_rate %.2f%% tt_move_cutoffs %llu\n",
         depth,
         (unsigned long long)searchNodes,
@@ -591,6 +592,7 @@ void Thread::print_info(int depth) {
         (unsigned long long)qDelta, (unsigned long long)qSEE,
         (unsigned long long)qIllegal, (unsigned long long)qMoves,
         (unsigned long long)qEvasions);
+    }
     fflush(stdout);
 }
 void update_capture_history(
@@ -647,7 +649,7 @@ void Thread::update_stats(Move best, int depth, int ply, Move* quiets, int nq, M
 
 template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply, bool mctsStore) {
     const Value alphaOriginal = alpha;
-    if (!QuietSearchOutput) ++qsNodes;
+    if (OptDebug) ++qsNodes;
     pvl[ply] = ply;
     count_node();
     if (Stop.load(std::memory_order_relaxed)) return 0;
@@ -658,16 +660,16 @@ template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply, bool 
         if (!has_legal_move(pos))
             return inCheck ? -MATE + ply : 0;
         if (inCheck) return 0;
-        if (!QuietSearchOutput) ++qsEvals;
+        if (OptDebug) ++qsEvals;
         return pos.evaluate();
     }
 
     TTData tt; U64 key = pos.key();
     TTable::Cl& tte = TT.at(key);   // computed once; reused by every probe/store below on this same key
     bool hit = TT.probe(tte, key, ply, tt);
-    if (hit) if (!QuietSearchOutput) ++qsTTHits;
+    if (hit) if (OptDebug) ++qsTTHits;
     if (!PV && hit && tt.score != NONE && ((tt.bound & B_LOWER && tt.score >= beta) || (tt.bound & B_UPPER && tt.score <= alpha))) {
-        if (!QuietSearchOutput) ++qsTTCutoffs;
+        if (OptDebug) ++qsTTCutoffs;
         return tt.score;
     }
 
@@ -676,7 +678,7 @@ template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply, bool 
     else {
         Value ev;
         if (hit && tt.eval != NONE) ev = tt.eval;
-        else { if (!QuietSearchOutput) ++qsEvals; ev = pos.evaluate(); }
+        else { if (OptDebug) ++qsEvals; ev = pos.evaluate(); }
         best = ev;
         if (hit && tt.score != NONE && !(tt.bound == B_NONE) && ((tt.score > ev && (tt.bound & B_LOWER)) || (tt.score < ev && (tt.bound & B_UPPER)))) best = tt.score;
         if (best >= beta) {
@@ -690,18 +692,18 @@ template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply, bool 
     MovePicker mp(*this, ply, hit ? tt.move : 0, true);
     Move bestMove = 0, m; int moves = 0;
     while ((m = mp.next()) != 0) {
-        if (!pos.legal(m)) { if (!QuietSearchOutput) ++qsIllegalMoves; continue; }
+        if (!pos.legal(m)) { if (OptDebug) ++qsIllegalMoves; continue; }
         moves++;
-        if (inCheck) if (!QuietSearchOutput) ++qsCheckEvasions;
+        if (inCheck) if (OptDebug) ++qsCheckEvasions;
         if (!inCheck && best > -TBWIN_IN_MAX) {
             if (mtype(m) != PROMO && futBase + PieceValue[mtype(m) == EP ? PAWN : ptype(pos.board[mto(m)])] <= alpha && !pos.gives_check(m)) {
-                if (!QuietSearchOutput) ++qsDeltaPrunes;
+                if (OptDebug) ++qsDeltaPrunes;
                 best = std::max(best, std::min(futBase, alpha));
                 continue;
             }
-            if (!pos.see_ge(m, 0)) { if (!QuietSearchOutput) ++qsSEEPrunes; continue; }
+            if (!pos.see_ge(m, 0)) { if (OptDebug) ++qsSEEPrunes; continue; }
         }
-        if (!QuietSearchOutput) ++qsMovesSearched;
+        if (OptDebug) ++qsMovesSearched;
         PREFETCH(&TT.at(pos.key_after(m)));
         pos.do_move(m);
         Value v = -qsearch<PV>(-beta, -alpha, ply + 1, mctsStore);
@@ -730,7 +732,7 @@ template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply, bool 
 template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int ply, bool cutNode) {
     const bool root = ply == 0;
     if (depth <= 0) return qsearch<PV>(alpha, beta, ply);
-    if (!QuietSearchOutput) ++diagSearchNodes;
+    if (OptDebug) ++diagSearchNodes;
     pvl[ply] = ply;
     count_node();
     if (Stop.load(std::memory_order_relaxed)) return 0;
@@ -880,11 +882,11 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
                 const bool historyGood = histScore >= 3000;
                 const int lateMoveThreshold = (3 + depth * depth) / (2 - improving);
                 if (!PV && moveCount >= lateMoveThreshold && !historyGood) {
-                    if (!QuietSearchOutput) ++diagLmpPrunes;
+                    if (OptDebug) ++diagLmpPrunes;
                     continue;
                 }
                 if (lmrDepth < 7 && histScore < -3000 * depth) {
-                    if (!QuietSearchOutput) ++diagHistoryPrunes;
+                    if (OptDebug) ++diagHistoryPrunes;
                     continue;
                 }
 
@@ -892,20 +894,20 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
                 const int futilityMargin = OptFutilityBase
                     + 150 * lmrDepth + historyFutility;
                 if (lmrDepth < 8 && eval + futilityMargin <= alpha) {
-                    if (!QuietSearchOutput) ++diagFutilityPrunes;
+                    if (OptDebug) ++diagFutilityPrunes;
                     continue;
                 }
 
                 const int historySee = std::clamp(histScore / 64, -80, 80);
                 const int seeThreshold = -30 * lmrDepth * lmrDepth - historySee;
                 if (!pos.see_ge(m, seeThreshold)) {
-                    if (!QuietSearchOutput) ++diagSeePrunes;
+                    if (OptDebug) ++diagSeePrunes;
                     continue;
                 }
                 if (historyGood && !QuietSearchOutput) ++diagHistoryProtected;
             }
             else if (!pos.see_ge(m, -190 * depth)) {
-                if (!QuietSearchOutput) ++diagSeePrunes;
+                if (OptDebug) ++diagSeePrunes;
                 continue;
             }
         }
@@ -925,7 +927,7 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
         else if (givesCheck) ext = 1;
         newDepth += ext;
 
-        if (!QuietSearchOutput) ++diagMovesSearched; // Count only moves that survive pruning and enter search.
+        if (OptDebug) ++diagMovesSearched; // Count only moves that survive pruning and enter search.
         ss[ply].cur = m; ss[ply].cont = cont[pc][t];
         PREFETCH(&TT.at(pos.key_after(m)));
         pos.do_move(m);
@@ -1008,9 +1010,9 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
                 bestMove = m;
                 if (PV) { pvt[ply][ply] = m; for (int k = ply + 1; k < pvl[ply + 1]; k++) pvt[ply][k] = pvt[ply + 1][k]; pvl[ply] = std::max(pvl[ply + 1], ply + 1); }
                 if (v >= beta) {
-                    if (!QuietSearchOutput) ++diagBetaCutoffs;
-                    if (moveCount == 1) if (!QuietSearchOutput) ++diagFirstMoveCutoffs;
-                    if (!root && m == ttMove) if (!QuietSearchOutput) ++diagTTMoveCutoffs;
+                    if (OptDebug) ++diagBetaCutoffs;
+                    if (moveCount == 1) if (OptDebug) ++diagFirstMoveCutoffs;
+                    if (!root && m == ttMove) if (OptDebug) ++diagTTMoveCutoffs;
                     break;
                 }
                 alpha = v;
