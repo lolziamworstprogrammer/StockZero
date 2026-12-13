@@ -88,6 +88,12 @@ namespace LeelaDNN {
             if (outputs.size() != 2 || outputs[0].empty() || outputs[1].empty()) {
                 lastError = "model did not return policy and WDL outputs"; return false;
             }
+            if (outputs[0].type() != CV_32F || outputs[1].type() != CV_32F) {
+                lastError = "policy/WDL outputs are not float32"; return false;
+            }
+            if (outputs[0].total() != 1858) {
+                lastError = "policy output does not contain 1858 entries"; return false;
+            }
             cv::Mat policy = outputs[0].isContinuous() ? outputs[0] : outputs[0].clone();
             const float* policyData = policy.ptr<float>();
             for (size_t i = 0; i < policy.total(); ++i) if (!std::isfinite(policyData[i])) {
@@ -102,7 +108,7 @@ namespace LeelaDNN {
             for (float x : wdl) if (!std::isfinite(x)) {
                 lastError = "WDL output contains non-finite values"; return false;
             }
-            return outputs[0].total() == 1858;
+            return true;
         } catch (const cv::Exception& e) {
             lastError = e.what(); return false;
         } catch (const std::exception& e) {
