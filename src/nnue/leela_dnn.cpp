@@ -1,6 +1,5 @@
-// Optional Leela ONNX loader and inference smoke-test.
-// This module deliberately does not encode chess positions yet: the exact
-// network input format must be verified from the ONNX model metadata first.
+// Optional Leela ONNX loader, classical 112-plane encoder, and policy/WDL inference.
+// The model metadata is verified as INPUT_CLASSICAL_112_PLANE / OUTPUT_WDL.
 #ifdef USE_LEELA
 namespace LeelaDNN {
     static cv::dnn::Net net;
