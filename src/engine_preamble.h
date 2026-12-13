@@ -41,6 +41,12 @@
 #include <zlib.h>
 #include <mutex>
 #endif
+#ifdef EMBED_LEELA
+extern "C" {
+    extern const unsigned char leela_blob[];
+    extern const unsigned long long leela_blob_size;
+}
+#endif
 #ifdef _WIN32
 #include <windows.h>
 #else
