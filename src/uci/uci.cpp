@@ -280,7 +280,11 @@ void uci_loop() {
                 "option name MCTSSimulations type spin default 256 min 0 max 100000\n"
                 "option name Clear Hash type button\n", OptEvalFile.c_str());
 #ifdef USE_LEELA
+#ifdef EMBED_LEELA
+            printf("option name UseLeela type check default false\noption name LeelaFile type string default <embedded>\n");
+#else
             printf("option name UseLeela type check default false\noption name LeelaFile type string default model.onnx\n");
+#endif
 #endif
             puts("uciok");
         }
