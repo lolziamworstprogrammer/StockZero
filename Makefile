@@ -30,6 +30,13 @@ nnue_blob.o: nnue_blob.cpp
 	$(CXX) -O1 -std=c++17 -c nnue_blob.cpp -o nnue_blob.o
 endif
 
+ifeq ($(USE_LEELA),1)
+CXXFLAGS += -DUSE_LEELA -fexceptions -frtti $(shell pkg-config --cflags opencv5)
+# OpenCV is provided as MinGW import libraries/DLLs by MSYS2 UCRT64; do not force static linking.
+LEELA_LIBS := $(shell pkg-config --libs opencv5) -lz
+LDFLAGS := -flto $(LEELA_LIBS)
+endif
+
 ifdef FATHOM
 CXXFLAGS += -DUSE_FATHOM -Ifathom
 OBJ += fathom_tbprobe.o
