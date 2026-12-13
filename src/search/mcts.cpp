@@ -14,7 +14,6 @@ struct MCTSNode {
     U64 key = 0;
     int visits = 0;
     double valueSum = 0.0; // always from the root side's perspective
-    double valueSqSum = 0.0;
     float prior = 1.0f;
     float evalValue = 0.0f; // always from the root side's perspective
     bool hasEval = false;
@@ -215,8 +214,7 @@ static double mcts_leaf_value(
     int ply,
     int depth
 ) {
-    // Reuse exact TT results; otherwise run full-window QSearch and publish
-    // only depth-zero QSearch bounds, never raw static NNUE scores.
+    // Prefer Leela WDL; if unavailable, reuse exact TT results or run QSearch.
     (void)depth;
 
     if (pos.is_draw(ply))
@@ -343,7 +341,6 @@ static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMo
         for (MCTSNode* cur = node; cur; cur = cur->parent) {
             ++cur->visits;
             cur->valueSum += value;
-            cur->valueSqSum += value * value;
         }
         ++completed;
         for (int undo = 0; undo < ply; ++undo) sim.undo_move();
