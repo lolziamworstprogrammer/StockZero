@@ -1,22 +1,36 @@
-# Optional Leela ONNX loader and embedding
+# Optional Leela ONNX inference and PUCT integration
 
-Build with USE_LEELA=1 for an external model, or USE_LEELA=1 EMBED_L=1 to compile LEELA_NET (default model.onnx) into the executable.
+Build with `USE_LEELA=1` for an external ONNX model, or `USE_LEELA=1 EMBED_L=1` to compile `LEELA_NET` (default `model.onnx`) into the executable.
 
 To embed both StockZero NNUE and Leela:
 
     make clean
     make EMBED=1 EMBED_L=1 USE_LEELA=1
 
-To select another uncompressed ONNX file, set LEELA_NET=path/to/model.onnx. The generated C++ byte array is compiled into the executable, so the model file is not needed at runtime. External .onnx and .onnx.gz loading remains supported. EMBED_L currently expects an uncompressed ONNX source file.
+To select another uncompressed ONNX file, set `LEELA_NET=path/to/model.onnx`. The generated C++ byte array is compiled into the executable, so the model file is not needed at runtime. External `.onnx` and `.onnx.gz` loading remains supported. `EMBED_L=1` expects an uncompressed ONNX source file.
 
-With EMBED_L=1, the default LeelaFile is <embedded>. Setting LeelaFile to an external .onnx or .onnx.gz file overrides the embedded model for that session.
+With `EMBED_L=1`, the default `LeelaFile` is `<embedded>`. Setting `LeelaFile` to an external `.onnx` or `.onnx.gz` file overrides the embedded model for that session.
 
-Test using UCI:
+## Network compatibility
+
+The integrated model is the ONNX export of Leela network `791556.pb.gz`. Its metadata identifies:
+
+- `INPUT_CLASSICAL_112_PLANE`
+- `OUTPUT_WDL`
+- `NETWORK_SE_WITH_HEADFORMAT`
+- `POLICY_ATTENTION`
+- `VALUE_WDL`
+
+StockZero encodes the 112 input planes, including up to eight historical positions, classical castling planes, side-to-move, rule-50 count and constant planes. The 1,858 policy outputs are mapped to legal StockZero moves and normalized over legal moves only. The WDL head is converted to a side-to-move value (`win - loss`) for PUCT backup.
+
+## UCI
 
     uci
     isready
     setoption name UseLeela value true
     leelatest
-    quit
+    go depth 12
 
-Important: the current smoke test still uses a zero-filled [1,112,8,8] tensor. This checks loading and inference only; it is not a valid chess-position encoding, and Leela is not yet connected to search or move ordering. Exact input-plane history semantics and the official 1858-move policy mapping still need implementation and tests.
+`UseLeela` enables Leela policy priors and WDL leaf values inside MCTS. If the model is unavailable or inference fails, StockZero falls back to its NNUE/PVS root priors and QSearch leaf evaluation. Alpha-Beta remains the main search; PUCT is a bounded sidecar. The 17-ply MCTS path cap is preserved.
+
+OpenCV DNN currently uses its default backend. GPU acceleration depends on the OpenCV build and is not guaranteed by this integration.
