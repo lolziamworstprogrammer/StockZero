@@ -1,8 +1,9 @@
-# make                        -> native build, loads EvalFile (default nn-62ef826d1a6d.nnue) from the working directory
-# make EMBED=1                -> bakes NET (below) into the executable, no external .nnue file needed at runtime
-# make EMBED=1 NET=whatever.nnue  -> embed a specific net instead (old format, the SF16.1 big net, or the experimental v16 net -- the engine auto-detects which of the three it is at startup, same as it does for an external file)
-# make FATHOM=1                -> Syzygy support (put Fathom's tbprobe.c/.h, tbconfig.h, tbchess.c in ./fathom/)
-# make pgo                     -> full Profile-Guided Optimization build (works with EMBED=1 and FATHOM=1)
+# make                         -> native build, loads EvalFile from the working directory
+# make EMBED=1                  -> embed the StockZero NNUE
+# make EMBED_L=1 USE_LEELA=1    -> embed LEELA_NET (default model.onnx) into the executable
+# make EMBED=1 EMBED_L=1 USE_LEELA=1 -> embed both networks
+# make FATHOM=1                 -> Syzygy support
+# make pgo                      -> full Profile-Guided Optimization build
 
 CXX      ?= g++
 CC       ?= gcc
@@ -10,7 +11,6 @@ CC       ?= gcc
 ARCH     ?= -march=native
 CXXFLAGS ?= -O3 -std=c++17 -pthread -DNDEBUG -flto -fno-exceptions -fno-rtti
 CXXFLAGS += $(ARCH)
-# static link so the exe runs without MinGW DLLs (libstdc++-6.dll, libgcc, libwinpthread)
 LDFLAGS  ?= -static -flto
 
 SRC       = engine.cpp
@@ -32,9 +32,21 @@ endif
 
 ifeq ($(USE_LEELA),1)
 CXXFLAGS += -DUSE_LEELA -fexceptions -frtti $(shell pkg-config --cflags opencv5)
-# OpenCV is provided as MinGW import libraries/DLLs by MSYS2 UCRT64; do not force static linking.
 LEELA_LIBS := $(shell pkg-config --libs opencv5) -lz
 LDFLAGS := -flto $(LEELA_LIBS)
+endif
+
+ifeq ($(EMBED_L),1)
+ifneq ($(USE_LEELA),1)
+$(error EMBED_L=1 requires USE_LEELA=1)
+endif
+LEELA_NET ?= model.onnx
+CXXFLAGS += -DEMBED_LEELA
+OBJ += leela_blob.o
+leela_blob.cpp: $(LEELA_NET) src/embed_leela.py
+	python src/embed_leela.py "$(LEELA_NET)" leela_blob.cpp
+leela_blob.o: leela_blob.cpp
+	$(CXX) -O1 -std=c++17 -c leela_blob.cpp -o leela_blob.o
 endif
 
 ifdef FATHOM
@@ -47,7 +59,6 @@ all: engine
 .PHONY: FORCE
 FORCE:
 
-# The modular sources are canonical; regenerate the amalgamated translation unit on every build.
 engine.cpp: FORCE
 	python src/amalgamate.py
 
@@ -66,4 +77,4 @@ pgo:
 	rm -f *.gcda
 
 clean:
-	rm -f engine engine.exe *.o *.gcda nnue_blob.cpp embed_nnue embed_nnue.exe
+	rm -f engine engine.exe *.o *.gcda nnue_blob.cpp leela_blob.cpp embed_nnue embed_nnue.exe
