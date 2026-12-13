@@ -1,5 +1,11 @@
 // MCTS nodes, expansion, selection, simulations, and root integration.
 // Compiled into the single engine translation unit by ../amalgamate.py.
+#ifdef USE_LEELA
+namespace LeelaDNN {
+    bool evaluate_position(const Position&, std::vector<float>&, float&);
+}
+#endif
+
 struct MCTSNode {
     MCTSNode* parent = nullptr;
     Move move = 0;
@@ -9,6 +15,8 @@ struct MCTSNode {
     double valueSum = 0.0; // always from the root side's perspective
     double valueSqSum = 0.0;
     float prior = 1.0f;
+    float evalValue = 0.0f; // always from the root side's perspective
+    bool hasEval = false;
     bool expanded = false;
     std::vector<std::pair<Move, float>> unexpanded;
     std::vector<MCTSNode*> children;
@@ -56,25 +64,110 @@ static float mcts_pvs_prior(
     return (float)rootScore;
 }
 
+static int mcts_policy_index(Move m) {
+    const int from = mfrom(m), to = mto(m);
+    auto baseMove = [](int a, int b) {
+        const int df = std::abs((a & 7) - (b & 7));
+        const int dr = std::abs((a >> 3) - (b >> 3));
+        return a != b && (df == 0 || dr == 0 || df == dr ||
+            (df == 1 && dr == 2) || (df == 2 && dr == 1));
+    };
+
+    int base = 0;
+    for (int s = 0; s < from; ++s)
+        for (int t = 0; t < 64; ++t)
+            if (baseMove(s, t)) ++base;
+    for (int t = 0; t < to; ++t)
+        if (baseMove(from, t)) ++base;
+    if (!baseMove(from, to)) return -1;
+
+    // The first 1,792 channels are ordered by source then destination square.
+    // The final channels encode queen, rook and bishop promotions.
+    if (mtype(m) != PROMO || mpromo(m) == KNIGHT)
+        return base;
+
+    const int pt = mpromo(m);
+    const int promoOrder = pt == QUEEN ? 0 : pt == ROOK ? 1 : pt == BISHOP ? 2 : -1;
+    if (promoOrder < 0) return base;
+
+    int pair = 0;
+    for (int s = 48; s < 56; ++s) {
+        for (int t = 56; t < 64; ++t) {
+            if (std::abs((s & 7) - (t & 7)) > 1) continue;
+            if (s == from && t == to)
+                return 1792 + pair * 3 + promoOrder;
+            ++pair;
+        }
+    }
+    return base;
+}
+
 static void mcts_expand(
     MCTSNode& node,
     Position& pos,
     bool root,
     const std::vector<RootMove>& rootMoves,
     Thread& worker,
+    int rootSide,
     i64 deadline = 0
 ) {
     node.expanded = true;
+
+#ifdef USE_LEELA
+    {
+        std::vector<float> policy;
+        float wdlValue = 0.0f;
+        if (LeelaDNN::evaluate_position(pos, policy, wdlValue) && policy.size() == 1858) {
+            node.evalValue = pos.side == rootSide ? wdlValue : -wdlValue;
+            node.hasEval = true;
+
+            std::vector<Move> legalMoves;
+            if (root) {
+                legalMoves.reserve(rootMoves.size());
+                for (const RootMove& rm : rootMoves) legalMoves.push_back(rm.move);
+            } else {
+                Move ml[256];
+                const int n = pos.gen(ml, GEN_ALL);
+                legalMoves.reserve(n);
+                for (int i = 0; i < n; ++i)
+                    if (pos.legal(ml[i])) legalMoves.push_back(ml[i]);
+            }
+
+            std::vector<std::pair<Move, float>> moves;
+            moves.reserve(legalMoves.size());
+            float maxLogit = -std::numeric_limits<float>::infinity();
+            for (Move move : legalMoves) {
+                const int pi = mcts_policy_index(move);
+                if (pi < 0 || pi >= (int)policy.size()) continue;
+                maxLogit = std::max(maxLogit, policy[pi]);
+                moves.emplace_back(move, policy[pi]);
+            }
+
+            double total = 0.0;
+            if (!moves.empty()) {
+                for (auto& entry : moves) {
+                    entry.second = std::exp(std::clamp(entry.second - maxLogit, -40.0f, 0.0f));
+                    total += entry.second;
+                }
+                if (total > 0.0)
+                    for (auto& entry : moves) entry.second = (float)(entry.second / total);
+                node.unexpanded = std::move(moves);
+                if (!QuietSearchOutput)
+                    printf("info string StockZero Leela: policy priors %zu legal moves, WDL value %.3f\n",
+                        node.unexpanded.size(), node.evalValue);
+                return;
+            }
+            node.hasEval = false; // terminal positions use the existing QSearch path
+        }
+    }
+#endif
 
     if (root) {
         std::vector<std::pair<Move, float>> moves;
         std::vector<double> scores(rootMoves.size(), 0.0);
         std::vector<size_t> candidateOrder(rootMoves.size());
 
-        moves.reserve(rootMoves.size());
-
-        // Stage 1: cheaply evaluate every legal root move with NNUE.
-        // Scores are stored from the root side's perspective.
+        // Fallback root priors: NNUE scores for every legal move, shallow PVS for the best three.
         for (size_t i = 0; i < rootMoves.size(); ++i) {
             worker.pos.copy_from(pos);
             worker.pos.do_move(rootMoves[i].move);
@@ -82,91 +175,52 @@ static void mcts_expand(
             candidateOrder[i] = i;
         }
 
-        // Stage 2: only spend PVS work on the strongest NNUE candidates.
-        std::stable_sort(
-            candidateOrder.begin(),
-            candidateOrder.end(),
-            [&](size_t a, size_t b) { return scores[a] > scores[b]; }
-        );
+        std::stable_sort(candidateOrder.begin(), candidateOrder.end(),
+            [&](size_t a, size_t b) { return scores[a] > scores[b]; });
 
-        const size_t candidateCount = std::min<size_t>(
-            rootMoves.size(), 3
-        );
-
-        // Stage 3: replace the cheap estimate with a genuine shallow PVS
-        // score for each selected candidate. Check the shared MCTS deadline
-        // before every search so unsearched moves keep their NNUE estimate.
+        const size_t candidateCount = std::min<size_t>(rootMoves.size(), 3);
         size_t pvsScored = 0;
         for (size_t j = 0; j < candidateCount; ++j) {
-            if (Stop.load(std::memory_order_relaxed) ||
-                (deadline && now_ms() >= deadline))
+            if (Stop.load(std::memory_order_relaxed) || (deadline && now_ms() >= deadline))
                 break;
-
             const size_t index = candidateOrder[j];
-            scores[index] = mcts_pvs_prior(
-                worker, pos, rootMoves[index].move, 2
-            );
+            scores[index] = mcts_pvs_prior(worker, pos, rootMoves[index].move, 2);
             ++pvsScored;
         }
 
-        // Stage 4: use PVS scores for searched candidates and retain NNUE
-        // scores for every other move, then normalize the full move set.
-        double maxScore = *std::max_element(scores.begin(), scores.end());
+        const double maxScore = *std::max_element(scores.begin(), scores.end());
         double total = 0.0;
-
         for (size_t i = 0; i < rootMoves.size(); ++i) {
-            const double exponent = std::clamp(
-                (scores[i] - maxScore) / 180.0,
-                -10.0,
-                0.0
-            );
+            const double exponent = std::clamp((scores[i] - maxScore) / 180.0, -10.0, 0.0);
             const float prior = (float)std::exp(exponent);
             moves.emplace_back(rootMoves[i].move, prior);
             total += prior;
         }
-
-        if (total > 0.0) {
-            for (auto& entry : moves)
-                entry.second = (float)(entry.second / total);
-        }
+        if (total > 0.0)
+            for (auto& entry : moves) entry.second = (float)(entry.second / total);
 
         if (!QuietSearchOutput)
-            printf("info string StockZero MCTS priors: NNUE %zu moves, PVS %zu/%zu candidates\\n",
+            printf("info string StockZero MCTS fallback priors: NNUE %zu moves, PVS %zu/%zu candidates\n",
                 rootMoves.size(), pvsScored, candidateCount);
-
         node.unexpanded = std::move(moves);
-    }
-    else {
+    } else {
         Move ml[256];
-        int n = pos.gen(ml, GEN_ALL);
-
+        const int n = pos.gen(ml, GEN_ALL);
         std::vector<std::pair<Move, float>> moves;
         moves.reserve(n);
-
         float total = 0.0f;
-
         for (int i = 0; i < n; ++i) {
-            if (!pos.legal(ml[i]))
-                continue;
-
-            float weight = std::exp(std::clamp(
-                mcts_move_weight(pos, ml[i]),
-                -2.0f,
-                3.0f
-            ));
-
+            if (!pos.legal(ml[i])) continue;
+            const float weight = std::exp(std::clamp(mcts_move_weight(pos, ml[i]), -2.0f, 3.0f));
             moves.emplace_back(ml[i], weight);
             total += weight;
         }
-
-        if (total > 0.0f) {
-            for (auto& entry : moves)
-                entry.second /= total;
-        }
-
+        if (total > 0.0f)
+            for (auto& entry : moves) entry.second /= total;
         node.unexpanded = std::move(moves);
     }
 }
+
 static double mcts_leaf_value(
     Thread& worker,
     const Position& pos,
@@ -181,6 +235,15 @@ static double mcts_leaf_value(
     if (pos.is_draw(ply))
         return 0.0;
 
+#ifdef USE_LEELA
+    {
+        std::vector<float> policy;
+        float wdlValue = 0.0f;
+        if (LeelaDNN::evaluate_position(pos, policy, wdlValue))
+            return pos.side == rootSide ? wdlValue : -wdlValue;
+    }
+#endif
+
     // QSearch detects checkmate and stalemate without a separate full move scan.
     worker.pos.copy_from(pos);
     TTData cached;
@@ -190,74 +253,54 @@ static double mcts_leaf_value(
     if (hit && cached.score != NONE && cached.bound == B_EXACT) {
         qscore = cached.score;
     } else {
-        qscore = worker.qsearch<true>(-INF, INF, ply, true);
-        if (Stop.load(std::memory_order_relaxed)) return 0.0;
-    }
-    double cp = (double)qscore * 100.0 / PAWN_CP;
-    if (pos.side != rootSide) cp = -cp;
-    return std::tanh(cp / 650.0);
-}
-
-static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMoves,
+        qscore = worker.qstatic void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMoves,
     int simulations, bool timeLimited) {
     if (simulations <= 0 || rootMoves.size() < 2) return;
     const int rootSide = rootPos.side;
-    std::mt19937_64 rng(rootPos.key() ^ (U64)simulations ^ 0x53544F434B5A4552ULL);
     MCTSNode root;
     root.side = rootSide;
     root.key = rootPos.key();
-    Position sim(1024);
-    sim.copy_from(rootPos);
-    std::deque<MCTSNode> nodeArena;
 
-    // Keep the MCTS helper worker alive across searches instead of allocating
-    // and destroying its large history tables on every move.
+    // Preserve the full move history: Leela's 112 planes include up to eight positions.
+    Position sim = rootPos;
+    std::deque<MCTSNode> nodeArena;
     static std::unique_ptr<Thread> leafWorker = std::make_unique<Thread>(1);
 
-    // Start the clock before root PVS-prior generation. Those searches are
-    // part of MCTS work and must consume the same budget as simulations.
     const i64 began = now_ms();
-    // Keep the PUCT sidecar small in clocked games: Alpha-Beta remains
-    // the primary search and must retain the overwhelming share of the budget.
-    // In bullet, cap this pre-search at 40 ms; in longer controls it scales
-    // gently but never consumes more than 10% of OptimumTime.
     const i64 budget = timeLimited
         ? std::max<i64>(1, std::min<i64>(40, OptimumTime / 10))
         : 25;
     const i64 deadline = began + budget;
-    mcts_expand(
-        root,
-        sim,
-        true,
-        rootMoves,
-        *leafWorker,
-        deadline
-    );
+    mcts_expand(root, sim, true, rootMoves, *leafWorker, rootSide, deadline);
     int completed = 0;
 
     for (int it = 0; it < simulations; ++it) {
-        if (Stop.load(std::memory_order_relaxed)) break;
-        if (now_ms() >= deadline) break;
+        if (Stop.load(std::memory_order_relaxed) || now_ms() >= deadline) break;
         MCTSNode* node = &root;
         int ply = 0;
 
-        while (node->expanded && node->unexpanded.empty() && !node->children.empty() && ply < 17) {
+        // Progressive widening expands high-prior moves gradually while PUCT
+        // can already revisit promising children.
+        while (node->expanded && ply < 17) {
+            const int wideningLimit = std::max(1, (int)(1.5 * std::sqrt((double)node->visits + 1.0)));
+            const bool canExpand = !node->unexpanded.empty() &&
+                (int)node->children.size() < wideningLimit;
+            if (canExpand || node->children.empty()) break;
+
             const double sign = node->side == rootSide ? 1.0 : -1.0;
-            const double rootN = std::sqrt((double)std::max(1, node->visits));
-            const double mean = node->visits
-                ? node->valueSum / node->visits : 0.0;
-            const double variance = node->visits
-                ? std::max(0.0, node->valueSqSum / node->visits - mean * mean)
-                : 1.0;
-            // Increase exploration when outcomes at this node are uncertain;
-            // settle toward the base constant as the value estimate stabilizes.
-            const double cpuct = 1.10 + 0.65 * std::sqrt(variance);
+            const double parentMean = node->visits ? node->valueSum / node->visits : 0.0;
+            const double cpuct = 1.35 + 0.55 * std::log1p((double)node->visits / 19652.0);
+            const double rootN = std::sqrt((double)node->visits + 1.0);
             MCTSNode* best = nullptr;
             double bestScore = -1e100;
+
             for (MCTSNode* child : node->children) {
-                double q = child->visits ? child->valueSum / child->visits : 0.0;
-                double u = cpuct * child->prior * rootN / (1.0 + child->visits);
-                double score = sign * q + u;
+                const double qRoot = child->visits
+                    ? child->valueSum / child->visits
+                    : parentMean - sign * 0.12;
+                const double q = sign * qRoot;
+                const double u = cpuct * child->prior * rootN / (1.0 + child->visits);
+                const double score = q + u;
                 if (score > bestScore) { bestScore = score; best = child; }
             }
             if (!best) break;
@@ -270,45 +313,41 @@ static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMo
         double value = 0.0;
         if (sim.is_draw(ply)) {
             value = 0.0;
-        }
-        else if (ply >= 17) {
-            value = mcts_leaf_value(*leafWorker, sim, rootSide, ply, 3);
-        }
-        else {
-            if (!node->expanded) mcts_expand(
-                *node,
-                sim,
-                false,
-                rootMoves,
-                *leafWorker
-            );
-            if (node->unexpanded.empty()) {
-                value = mcts_leaf_value(*leafWorker, sim, rootSide, ply, 3);
-            }
-            else {
-                // Sample an unexpanded move by its normalized prior.
-                double r = std::generate_canonical<double, 32>(rng), acc = 0.0;
-                size_t chosen = node->unexpanded.size() - 1;
-                for (size_t j = 0; j < node->unexpanded.size(); ++j) {
-                    acc += node->unexpanded[j].second;
-                    if (r <= acc) { chosen = j; break; }
-                }
-                Move m = node->unexpanded[chosen].first;
-                float prior = node->unexpanded[chosen].second;
-                node->unexpanded[chosen] = node->unexpanded.back();
+        } else if (ply >= 17) {
+            value = node->hasEval ? node->evalValue :
+                mcts_leaf_value(*leafWorker, sim, rootSide, ply, 3);
+        } else {
+            if (!node->expanded)
+                mcts_expand(*node, sim, false, rootMoves, *leafWorker, rootSide);
+
+            const int wideningLimit = std::max(1, (int)(1.5 * std::sqrt((double)node->visits + 1.0)));
+            if (!node->unexpanded.empty() && (int)node->children.size() < wideningLimit) {
+                auto chosen = std::max_element(node->unexpanded.begin(), node->unexpanded.end(),
+                    [](const auto& a, const auto& b) { return a.second < b.second; });
+                const Move move = chosen->first;
+                const float prior = chosen->second;
+                *chosen = node->unexpanded.back();
                 node->unexpanded.pop_back();
-                sim.do_move(m);
+
+                sim.do_move(move);
                 ++ply;
                 nodeArena.emplace_back();
-                MCTSNode* childRaw = &nodeArena.back();
-                childRaw->parent = node;
-                childRaw->move = m;
-                childRaw->side = sim.side;
-                childRaw->key = sim.key();
-                childRaw->prior = prior;
-                node->children.emplace_back(childRaw);
-                node = childRaw;
-                value = mcts_leaf_value(*leafWorker, sim, rootSide, ply, 3);
+                MCTSNode* child = &nodeArena.back();
+                child->parent = node;
+                child->move = move;
+                child->side = sim.side;
+                child->key = sim.key();
+                child->prior = prior;
+                node->children.emplace_back(child);
+                node = child;
+
+                if (ply < 17 && !sim.is_draw(ply))
+                    mcts_expand(*node, sim, false, rootMoves, *leafWorker, rootSide);
+                value = node->hasEval ? node->evalValue :
+                    mcts_leaf_value(*leafWorker, sim, rootSide, ply, 3);
+            } else {
+                value = node->hasEval ? node->evalValue :
+                    mcts_leaf_value(*leafWorker, sim, rootSide, ply, 3);
             }
         }
 
@@ -318,14 +357,9 @@ static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMo
             cur->valueSqSum += value * value;
         }
         ++completed;
-
-        // Undo every move made during this simulation. Position::undo_move()
-        // restores board, side-to-move, and the prior NNUE accumulator state.
-        for (int undo = 0; undo < ply; ++undo)
-            sim.undo_move();
+        for (int undo = 0; undo < ply; ++undo) sim.undo_move();
     }
 
-    // Publish the most-visited child for every explored position as an advisory hint.
     auto publish_hint = [](const MCTSNode& node) {
         const MCTSNode* best = nullptr;
         for (const MCTSNode* child : node.children)
@@ -334,28 +368,25 @@ static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMo
     };
     publish_hint(root);
     for (const MCTSNode& node : nodeArena) publish_hint(node);
-
     if (root.children.empty()) return;
 
-    // Preserve MCTS visit counts on root moves so alpha-beta can use them
-    // as a tie-breaker throughout iterative deepening. Alpha-beta scores
-    // and previous-iteration scores always take priority.
     for (RootMove& rm : rootMoves) {
         rm.mctsVisits = 0;
-        for (const MCTSNode* child : root.children) {
-            if (child->move == rm.move) {
-                rm.mctsVisits = child->visits;
-                break;
-            }
-        }
+        for (const MCTSNode* child : root.children)
+            if (child->move == rm.move) { rm.mctsVisits = child->visits; break; }
     }
-
     std::stable_sort(rootMoves.begin(), rootMoves.end(),
-        [](const RootMove& a, const RootMove& b) {
-            return a.mctsVisits > b.mctsVisits;
-        });
+        [](const RootMove& a, const RootMove& b) { return a.mctsVisits > b.mctsVisits; });
+
     if (!QuietSearchOutput)
-        printf("info string StockZero PUCT: %d/%d simulations, shallow-PVS root priors\n", completed, simulations);
+        printf("info string StockZero PUCT: %d/%d simulations, %s priors, progressive widening, FPU\n",
+            completed, simulations,
+#ifdef USE_LEELA
+            root.hasEval ? "Leela policy/WDL" : "fallback"
+#else
+            "NNUE/PVS"
+#endif
+        );
 }
 
 // ----------------------------------------------------------------------------
