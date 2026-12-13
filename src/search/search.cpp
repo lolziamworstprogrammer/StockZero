@@ -2,6 +2,24 @@
 // Compiled into the single engine translation unit by ../amalgamate.py.
 // ----------------------------------------------------------------------------
 struct RootMove { Move move; Value score = -INF, prev = -INF; int selDepth = 0; int mctsVisits = 0; std::vector<Move> pv; };
+
+// MCTS move-ordering sidecar. Main TT entries retain verified AB data.
+struct MCTSHintEntry { U64 key = 0; Move move = 0; };
+static constexpr size_t MCTS_HINT_COUNT = 1u << 18;
+static MCTSHintEntry MCTSHintTable[MCTS_HINT_COUNT];
+static Move mcts_hint_probe(U64 key) {
+    if (!key) return 0;
+    const MCTSHintEntry& e = MCTSHintTable[key & (MCTS_HINT_COUNT - 1)];
+    return e.key == key ? e.move : 0;
+}
+static void mcts_hint_store(U64 key, Move move) {
+    if (!key || !move) return;
+    MCTSHintEntry& e = MCTSHintTable[key & (MCTS_HINT_COUNT - 1)];
+    e.key = key; e.move = move;
+}
+static void mcts_hint_clear() {
+    std::memset(MCTSHintTable, 0, sizeof(MCTSHintTable));
+}
 // Estimate root difficulty for time allocation; this is not an evaluation.
 struct RootComplexityFeatures {
     double branching = 0.0;
@@ -266,7 +284,7 @@ struct Thread {
         }
     }
     template <bool PV> Value search(Value alpha, Value beta, int depth, int ply, bool cutNode);
-    template <bool PV> Value qsearch(Value alpha, Value beta, int ply);
+    template <bool PV> Value qsearch(Value alpha, Value beta, int ply, bool mctsStore = false);
     void iterate();
     void print_info(int depth);
     void update_stats(Move best, int depth, int ply, Move* quiets, int nq, Move* caps, int nc);
@@ -284,10 +302,10 @@ std::string score_str(Value v) {
 // Staged move picker: TT move -> good captures -> killers -> counter -> quiets -> bad captures.
 // Moves are generated lazily, so a cutoff on the first move never pays for generating the rest.
 struct MovePicker {
-    enum { TT, CAP_INIT, GOOD_CAP, K1, K2, CM, Q_INIT, QUIET, BAD_CAP, EV_INIT, EVASION, QC_INIT, QCAP, DONE };
+    enum { TT, CAP_INIT, GOOD_CAP, MCTS, K1, K2, CM, Q_INIT, QUIET, BAD_CAP, EV_INIT, EVASION, QC_INIT, QCAP, DONE };
     Thread& th; Position& pos; int ply, stage, cur = 0, end = 0, nbad = 0, curBad = 0;
     bool qs, inCheck;
-    Move tt = 0, cm = 0, ml[256], bad[256], given[3] = { 0, 0, 0 };   // killer1, killer2, counter actually returned
+    Move tt = 0, mcts = 0, cm = 0, ml[256], bad[256], given[4] = { 0, 0, 0, 0 };   // killer1, killer2, counter actually returned
     int sc[256];
     bool useCont1 = false;
     bool useCont2 = false;
@@ -325,6 +343,7 @@ MovePicker::MovePicker(Thread& t, int p, Move ttMove, bool qsearch) : th(t), pos
     inCheck = pos.in_check();
     if (ttMove && pos.pseudo_legal(ttMove) && (!qs || inCheck || (mtype(ttMove) == PROMO ? mpromo(ttMove) == QUEEN : pos.is_capture(ttMove)))) tt = ttMove;
     stage = TT;
+    if (!qs) mcts = mcts_hint_probe(pos.key());
     if (!qs && ply >= 1 && th.ss[ply - 1].cur && th.ss[ply - 1].cur != NULLMV) {
         Move pm = th.ss[ply - 1].cur; cm = th.counter[pos.board[mto(pm)]][mto(pm)];
 
@@ -431,7 +450,16 @@ Move MovePicker::next(bool skipQuiets) {
             if (!pos.see_ge(m, 0)) { bad[nbad++] = m; continue; }
             return m;
         }
-        stage = K1; break;
+        stage = MCTS; break;
+    case MCTS:
+        stage = K1;
+        if (!skipQuiets && mcts && mcts != tt && mcts != given[0] && mcts != given[1] && mcts != cm &&
+            mcts != th.ss[ply].killers[0] && mcts != th.ss[ply].killers[1] &&
+            !pos.is_capture(mcts) && mtype(mcts) != PROMO && pos.pseudo_legal(mcts)) {
+            given[3] = mcts;
+            return mcts;
+        }
+        break;
     case K1: case K2: {
         int idx = stage == K1 ? 0 : 1;
         Move k = th.ss[ply].killers[idx];
@@ -454,7 +482,7 @@ Move MovePicker::next(bool skipQuiets) {
             Move m = ml[i];
 
             if (m == tt || m == given[0] ||
-                m == given[1] || m == given[2])
+                m == given[1] || m == given[2] || m == given[3])
                 continue;
 
             ml[out] = m;
@@ -617,7 +645,8 @@ void Thread::update_stats(Move best, int depth, int ply, Move* quiets, int nq, M
     for (int i = 0; i < nc; i++) { Move c = caps[i]; int vic = mtype(c) == EP ? PAWN : ptype(pos.board[mto(c)]); upd(capHist[pos.board[mfrom(c)]][mto(c)][vic], -bonus); }
 }
 
-template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply) {
+template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply, bool mctsStore) {
+    const Value alphaOriginal = alpha;
     if (!QuietSearchOutput) ++qsNodes;
     pvl[ply] = ply;
     count_node();
@@ -652,7 +681,7 @@ template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply) {
         if (hit && tt.score != NONE && !(tt.bound == B_NONE) && ((tt.score > ev && (tt.bound & B_LOWER)) || (tt.score < ev && (tt.bound & B_UPPER)))) best = tt.score;
         if (best >= beta) {
             if (!has_legal_move(pos)) return 0;
-            if (!hit) TT.store(tte, key, best, ev, 0, B_LOWER, false, 0, ply);
+            if (!hit) TT.store(tte, key, best, ev, 0, B_LOWER, false, 0, ply, mctsStore);
             return best;
         }
         if (best > alpha) alpha = best;
@@ -675,7 +704,7 @@ template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply) {
         if (!QuietSearchOutput) ++qsMovesSearched;
         PREFETCH(&TT.at(pos.key_after(m)));
         pos.do_move(m);
-        Value v = -qsearch<PV>(-beta, -alpha, ply + 1);
+        Value v = -qsearch<PV>(-beta, -alpha, ply + 1, mctsStore);
         pos.undo_move();
         if (Stop.load(std::memory_order_relaxed)) return 0;
         if (v > best) {
@@ -694,7 +723,7 @@ template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply) {
     // ordinary static evaluation.
     if (!inCheck && !moves && !has_legal_move(pos))
         return 0;
-    TT.store(tte, key, best, NONE, 0, best >= beta ? B_LOWER : (PV && bestMove) ? B_EXACT : B_UPPER, false, bestMove, ply);
+    TT.store(tte, key, best, NONE, 0, best >= beta ? B_LOWER : best <= alphaOriginal ? B_UPPER : B_EXACT, false, bestMove, ply, mctsStore);
     return best;
 }
 
