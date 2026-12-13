@@ -85,6 +85,11 @@ namespace LeelaDNN {
         }
     }
 
+    bool enabled() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return OptUseLeela && loaded;
+    }
+
     // Encode the confirmed INPUT_CLASSICAL_112_PLANE format and return
     // the policy logits plus WDL value (win probability minus loss probability).
     bool evaluate_position(const Position& pos, std::vector<float>& policy, float& value) {
