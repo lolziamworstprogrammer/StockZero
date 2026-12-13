@@ -387,6 +387,17 @@ void uci_loop() {
             printf("gui board %s side %c check %d reps %d fifty %d insuf %d legal%s\n", b.c_str(), RootPos.side == WHITE ? 'w' : 'b', (int)RootPos.in_check(), reps, RootPos.rule50(), insuf, lg.c_str());
         }
         else if (tok == "eval") printf("info string eval (side to move) = %d cp\n", RootPos.evaluate() * 100 / PAWN_CP);
+
+#ifdef USE_LEELA
+        else if (tok == "leelatest") {
+            std::vector<int> policyShape, wdlShape;
+            std::vector<float> wdl;
+            if (LeelaDNN::smoke_test(policyShape, wdlShape, wdl))
+                printf("info string Leela inference PASS policy=%d WDL=%g,%g,%g\n",
+                    policyShape.empty() ? 0 : policyShape.back(), wdl[0], wdl[1], wdl[2]);
+            else printf("info string Leela inference FAIL: %s\n", LeelaDNN::lastError.c_str());
+        }
+#endif
         else if (tok == "perft") { int d = 1; is >> d; i64 t0 = now_ms(); U64 n = perft(RootPos, d); i64 el = std::max<i64>(1, now_ms() - t0); printf("nodes %llu time %lld nps %lld\n", (unsigned long long)n, (long long)el, (long long)(n * 1000 / el)); }
         else if (tok == "bench") {
             int d = 8; is >> d;
