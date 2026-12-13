@@ -78,7 +78,8 @@ namespace LeelaDNN {
         if (!loaded) { lastError = "Leela model is not loaded"; return false; }
         try {
             // Shape is NCHW: batch=1, planes=112, rows=8, columns=8.
-            cv::Mat input = cv::Mat::zeros(4, new int[4]{1, 112, 8, 8}, CV_32F);
+            const int inputDims[4] = {1, 112, 8, 8};
+            cv::Mat input = cv::Mat::zeros(4, inputDims, CV_32F);
             net.setInput(input, "/input/planes");
             std::vector<cv::Mat> outputs;
             net.forward(outputs, std::vector<cv::String>{"/output/policy", "/output/wdl"});
