@@ -132,8 +132,10 @@ static RootComplexityFeatures measure_root_complexity(
     f.endgame = std::clamp((0.42 - materialPhase) / 0.42, 0.0, 1.0);
     f.pawnRace = endgame_pawn_race_signal(pos);
 
+    // Tactical risk is deliberately independent of the strategic/endgame
+    // signals: a low-material position can still contain a forcing mating attack.
     f.tacticalRisk = std::clamp(
-        0.48 * f.forcing + 0.30 * f.looseMaterial + 0.22 * f.kingPressure,
+        0.40 * f.forcing + 0.32 * f.looseMaterial + 0.28 * f.kingPressure,
         0.0, 1.0);
     return f;
 }
@@ -221,8 +223,18 @@ static int choose_mcts_budget(
     strategicWeight *= 1.0 + 0.20 * EvalInstability;
     strategicWeight = std::clamp(strategicWeight, 0.0, 1.0);
 
+    // Tactical override: when the root is exceptionally forcing or dangerous,
+    // do not spend the clock on a speculative MCTS sidecar. PVS/Alpha-Beta
+    // remains the primary search and its tactical extensions/qsearch take over.
+    if (f.tacticalRisk >= 0.72 ||
+        f.kingPressure >= 0.88 ||
+        (f.forcing >= 0.80 && f.looseMaterial >= 0.45))
+        return 0;
+
+    // Gradually reduce MCTS as tactical risk rises. Quiet endgames and pawn
+    // races retain their strategic boost above, but never bypass this gate.
     double tacticalWeight = std::clamp(
-        1.0 - 0.85 * f.tacticalRisk,
+        1.0 - 0.90 * f.tacticalRisk,
         0.0, 1.0
     );
 
