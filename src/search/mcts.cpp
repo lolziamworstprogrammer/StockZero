@@ -14,6 +14,7 @@ struct MCTSNode {
     U64 key = 0;
     int visits = 0;
     double valueSum = 0.0; // always from the root side's perspective
+    double valueSqSum = 0.0; // second moment for variance-aware exploration
     float prior = 1.0f;
     float evalValue = 0.0f; // always from the root side's perspective
     bool hasEval = false;
@@ -285,11 +286,23 @@ static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMo
             MCTSNode* best = nullptr;
             double bestScore = -1e100;
             for (MCTSNode* child : node->children) {
-                const double qRoot = child->visits
+                const double meanRoot = child->visits
                     ? child->valueSum / child->visits
                     : parentMean - sign * 0.12;
+                // Implicit-minimax backup: blend rollout mean with the child's
+                // static/PVS estimate, while retaining empirical values as visits grow.
+                const double implicitWeight = OptExperimentalThings && child->hasEval
+                    ? 1.0 / (1.0 + 0.35 * child->visits) : 0.0;
+                const double qRoot = meanRoot * (1.0 - implicitWeight)
+                    + (double)child->evalValue * implicitWeight;
+                const double variance = child->visits > 1
+                    ? std::max(0.0, child->valueSqSum / child->visits - meanRoot * meanRoot)
+                    : 0.25;
+                const double varianceBonus = OptExperimentalThings && child->visits > 1
+                    ? 0.18 * std::sqrt(variance * std::log((double)node->visits + 1.0)
+                        / (double)child->visits) : 0.0;
                 const double u = cpuct * child->prior * rootN / (1.0 + child->visits);
-                const double score = sign * qRoot + u;
+                const double score = sign * qRoot + u + varianceBonus;
                 if (score > bestScore) { bestScore = score; best = child; }
             }
             if (!best) break;
@@ -348,6 +361,7 @@ static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMo
         for (MCTSNode* cur = node; cur; cur = cur->parent) {
             ++cur->visits;
             cur->valueSum += value;
+            cur->valueSqSum += value * value;
         }
         ++completed;
         for (int undo = 0; undo < ply; ++undo) sim.undo_move();

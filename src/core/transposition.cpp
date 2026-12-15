@@ -113,6 +113,7 @@ i64 StartTime, OptimumTime, MaximumTime;
 bool UseTime = false;
 int OptHash = 64, OptThreads = 1, OptMultiPV = 1, OptOverhead = 30, OptSyzProbeDepth = 1;
 bool OptPonder = true;
+bool OptExperimentalThings = false; // enables the experimental search bundle
 bool OptAdaptiveTime = true;
 bool OptDebug = false; // UCI Debug: print searchstats and qsearchstats
 double SearchComplexity = 0.5; // root-position estimate in [0, 1]

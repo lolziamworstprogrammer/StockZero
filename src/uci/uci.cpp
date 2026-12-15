@@ -278,6 +278,7 @@ void uci_loop() {
                 "option name UseMCTS type check default true\n"
                 "option name AdaptiveMCTS type check default true\n"
                 "option name MCTSSimulations type spin default 256 min 0 max 100000\n"
+                "option name experimentalthings type check default false\n"
                 "option name Clear Hash type button\n", OptEvalFile.c_str());
 #ifdef USE_LEELA
 #ifdef EMBED_LEELA
@@ -337,6 +338,7 @@ void uci_loop() {
             else if (name == "UseMCTS") OptUseMCTS = val == "true";
             else if (name == "AdaptiveMCTS") OptAdaptiveMCTS = val == "true";
             else if (name == "MCTSSimulations") OptMCTSSimulations = std::clamp(I(), 0, 100000);
+            else if (name == "experimentalthings") OptExperimentalThings = val == "true";
             else if (name == "Clear Hash") TT.clear();
         }
         else if (tok == "position") {
