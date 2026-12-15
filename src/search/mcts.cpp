@@ -258,8 +258,10 @@ static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMo
     static std::unique_ptr<Thread> leafWorker = std::make_unique<Thread>(1);
 
     const i64 began = now_ms();
+    // Clock-controlled MCTS is deliberately a small sidecar. Do not
+    // cap its tree/PV depth: let the deadline and simulation budget govern it.
     const i64 budget = timeLimited
-        ? std::max<i64>(1, std::min<i64>(160, OptimumTime / 4))
+        ? std::max<i64>(1, std::min<i64>(40, OptimumTime / 16))
         : 250;
     const i64 deadline = began + budget;
     mcts_expand(root, sim, true, rootMoves, *leafWorker, rootSide, deadline);
@@ -270,7 +272,7 @@ static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMo
         MCTSNode* node = &root;
         int ply = 0;
 
-        while (node->expanded && ply < 17) {
+        while (node->expanded && now_ms() < deadline) {
             const int wideningLimit = std::max(1, (int)(1.5 * std::sqrt((double)node->visits + 1.0)));
             const bool canExpand = !node->unexpanded.empty() &&
                 (int)node->children.size() < wideningLimit;
@@ -297,12 +299,17 @@ static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMo
             if (sim.is_draw(ply)) break;
         }
 
+        // A timed search has no fixed MCTS ply ceiling. The clock is the
+        // stopping condition; if the deadline expires while traversing, undo
+        // the partial path and leave the remaining clock to Alpha-Beta.
+        if (now_ms() >= deadline) {
+            for (int undo = 0; undo < ply; ++undo) sim.undo_move();
+            break;
+        }
+
         double value = 0.0;
         if (sim.is_draw(ply)) {
             value = 0.0;
-        } else if (ply >= 17) {
-            value = node->hasEval ? node->evalValue :
-                mcts_leaf_value(*leafWorker, sim, rootSide, ply, 3);
         } else {
             if (!node->expanded)
                 mcts_expand(*node, sim, false, rootMoves, *leafWorker, rootSide);
@@ -328,7 +335,7 @@ static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMo
                 node->children.emplace_back(child);
                 node = child;
 
-                if (ply < 17 && !sim.is_draw(ply))
+                if (!sim.is_draw(ply))
                     mcts_expand(*node, sim, false, rootMoves, *leafWorker, rootSide);
                 value = node->hasEval ? node->evalValue :
                     mcts_leaf_value(*leafWorker, sim, rootSide, ply, 3);
