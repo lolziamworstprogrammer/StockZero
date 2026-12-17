@@ -77,7 +77,6 @@ struct TTable {
             if (s < repScore) { repScore = s; rep = &c.e[i]; }
         }
         if (same) {
-            const int oldDepth = (int)((old >> 48) & 255);
             if (!m) m = (Move)old;
             // A qsearch or in-check store may not have a fresh static eval.
             // Preserve the existing eval instead of erasing a useful TT value.
