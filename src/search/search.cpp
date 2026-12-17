@@ -1,25 +1,7 @@
 // PVS/alpha-beta search, move ordering, histories, threads, and root search.
 // Compiled into the single engine translation unit by ../amalgamate.py.
 // ----------------------------------------------------------------------------
-struct RootMove { Move move; Value score = -INF, prev = -INF; int selDepth = 0; int mctsVisits = 0; std::vector<Move> pv; };
-
-// MCTS move-ordering sidecar. Main TT entries retain verified AB data.
-struct MCTSHintEntry { U64 key = 0; Move move = 0; };
-static constexpr size_t MCTS_HINT_COUNT = 1u << 18;
-static MCTSHintEntry MCTSHintTable[MCTS_HINT_COUNT];
-static Move mcts_hint_probe(U64 key) {
-    if (!key) return 0;
-    const MCTSHintEntry& e = MCTSHintTable[key & (MCTS_HINT_COUNT - 1)];
-    return e.key == key ? e.move : 0;
-}
-static void mcts_hint_store(U64 key, Move move) {
-    if (!key || !move) return;
-    MCTSHintEntry& e = MCTSHintTable[key & (MCTS_HINT_COUNT - 1)];
-    e.key = key; e.move = move;
-}
-static void mcts_hint_clear() {
-    std::memset(MCTSHintTable, 0, sizeof(MCTSHintTable));
-}
+struct RootMove { Move move; Value score = -INF, prev = -INF; int selDepth = 0; std::vector<Move> pv; };
 // Estimate root difficulty for time allocation; this is not an evaluation.
 struct RootComplexityFeatures {
     double branching = 0.0;
@@ -314,10 +296,10 @@ std::string score_str(Value v) {
 // Staged move picker: TT move -> good captures -> killers -> counter -> quiets -> bad captures.
 // Moves are generated lazily, so a cutoff on the first move never pays for generating the rest.
 struct MovePicker {
-    enum { TT, CAP_INIT, GOOD_CAP, MCTS, K1, K2, CM, Q_INIT, QUIET, BAD_CAP, EV_INIT, EVASION, QC_INIT, QCAP, DONE };
+    enum { TT, CAP_INIT, GOOD_CAP, K1, K2, CM, Q_INIT, QUIET, BAD_CAP, EV_INIT, EVASION, QC_INIT, QCAP, DONE };
     Thread& th; Position& pos; int ply, stage, cur = 0, end = 0, nbad = 0, curBad = 0;
     bool qs, inCheck;
-    Move tt = 0, mcts = 0, cm = 0, ml[256], bad[256], given[4] = { 0, 0, 0, 0 };   // killer1, killer2, counter actually returned
+    Move tt = 0, cm = 0, ml[256], bad[256], given[3] = { 0, 0, 0 };   // killer1, killer2, counter actually returned
     int sc[256];
     bool useCont1 = false;
     bool useCont2 = false;
@@ -355,7 +337,6 @@ MovePicker::MovePicker(Thread& t, int p, Move ttMove, bool qsearch) : th(t), pos
     inCheck = pos.in_check();
     if (ttMove && pos.pseudo_legal(ttMove) && (!qs || inCheck || (mtype(ttMove) == PROMO ? mpromo(ttMove) == QUEEN : pos.is_capture(ttMove)))) tt = ttMove;
     stage = TT;
-    if (!qs) mcts = mcts_hint_probe(pos.key());
     if (!qs && ply >= 1 && th.ss[ply - 1].cur && th.ss[ply - 1].cur != NULLMV) {
         Move pm = th.ss[ply - 1].cur; cm = th.counter[pos.board[mto(pm)]][mto(pm)];
 
@@ -462,16 +443,7 @@ Move MovePicker::next(bool skipQuiets) {
             if (!pos.see_ge(m, 0)) { bad[nbad++] = m; continue; }
             return m;
         }
-        stage = MCTS; break;
-    case MCTS:
-        stage = K1;
-        if (!skipQuiets && mcts && mcts != tt && mcts != given[0] && mcts != given[1] && mcts != cm &&
-            mcts != th.ss[ply].killers[0] && mcts != th.ss[ply].killers[1] &&
-            !pos.is_capture(mcts) && mtype(mcts) != PROMO && pos.pseudo_legal(mcts)) {
-            given[3] = mcts;
-            return mcts;
-        }
-        break;
+        stage = K1; break;
     case K1: case K2: {
         int idx = stage == K1 ? 0 : 1;
         Move k = th.ss[ply].killers[idx];
@@ -1092,7 +1064,7 @@ void Thread::iterate() {
             }
             while (true) {
                 Value v = search<true>(alpha, beta, rootDepth, 0, false);
-                std::stable_sort(rootMoves.begin() + pvIdx, rootMoves.end(), [](const RootMove& a, const RootMove& b) { return a.score > b.score || (a.score == b.score && (a.prev > b.prev || (a.prev == b.prev && a.mctsVisits > b.mctsVisits))); });
+                std::stable_sort(rootMoves.begin() + pvIdx, rootMoves.end(), [](const RootMove& a, const RootMove& b) { return a.score > b.score || (a.score == b.score && (a.prev > b.prev || (a.prev == b.prev && false))); });
                 if (Stop) break;
                 if (v <= alpha) { beta = (alpha + beta) / 2; alpha = std::max(v - delta, -INF); }
                 else if (v >= beta) beta = std::min(v + delta, INF);
