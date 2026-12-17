@@ -19,7 +19,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstddef>
-#include <deque>
 #if defined(__AVX2__)
 #include <immintrin.h>
 #endif
@@ -1142,11 +1141,11 @@ struct TTable {
         }
         return false;
     }
-    void store(Cl& c, U64 key, Value v, Value ev, int depth, int bound, bool pv, Move m, int ply, bool mctsStore = false) {
+    void store(Cl& c, U64 key, Value v, Value ev, int depth, int bound, bool pv, Move m, int ply) {
         E* rep = nullptr; int repScore = 1 << 30; U64 old = 0; bool same = false;
         for (int i = 0; i < 4; i++) {
             U64 d = c.e[i].d.load(std::memory_order_relaxed), k = c.e[i].k.load(std::memory_order_relaxed);
-            if (!d && !k) { rep = &c.e[i]; if (mctsStore) repScore = -1; break; }
+            if (!d && !k) { rep = &c.e[i]; break; }
             if ((k ^ d) == key) { rep = &c.e[i]; same = true; old = d; break; }
             int age = ((int)(gen & 31) - (int)(d >> 59) + 32) & 31;
             const int depth = (int)((d >> 48) & 255);
@@ -1157,10 +1156,7 @@ struct TTable {
                 + ((flags & 4) ? 2 : 0);
             if (s < repScore) { repScore = s; rep = &c.e[i]; }
         }
-        if (mctsStore && !same && repScore != -1) return;
         if (same) {
-            const int oldDepth = (int)((old >> 48) & 255);
-            if (mctsStore && oldDepth > 0) return;
             if (!m) m = (Move)old;
             // A qsearch or in-check store may not have a fresh static eval.
             // Preserve the existing eval instead of erasing a useful TT value.
@@ -1195,14 +1191,12 @@ bool UseTime = false;
 int OptHash = 64, OptThreads = 1, OptMultiPV = 1, OptOverhead = 30, OptSyzProbeDepth = 1;
 bool OptPonder = true;
 bool OptAdaptiveTime = true;
+bool OptDebug = false; // UCI Debug: print searchstats and qsearchstats
 double SearchComplexity = 0.5; // root-position estimate in [0, 1]
 std::atomic<double> EvalInstability{ 0.0 };
 Value PreviousRootEval = 0;
 bool HasPreviousRootEval = false;
 bool QuietSearchOutput = false; // suppress per-move UCI output during native SPSA self-play
-bool OptUseMCTS = true;
-bool OptAdaptiveMCTS = true;
-int OptMCTSSimulations = 256;
 int OptNullMinMaterial = 1300;   // null move is off when the mover has less non-pawn material than this (endgames)
 int LMR[64][64];
 
@@ -1237,166 +1231,8 @@ int TBLargestPieces = 0;
 // PVS/alpha-beta search, move ordering, histories, threads, and root search.
 // Compiled into the single engine translation unit by ../amalgamate.py.
 // ----------------------------------------------------------------------------
-struct RootMove { Move move; Value score = -INF, prev = -INF; int selDepth = 0; int mctsVisits = 0; std::vector<Move> pv; };
+struct RootMove { Move move; Value score = -INF, prev = -INF; int selDepth = 0; std::vector<Move> pv; };
 
-// MCTS move-ordering sidecar. Main TT entries retain verified AB data.
-struct MCTSHintEntry { U64 key = 0; Move move = 0; };
-static constexpr size_t MCTS_HINT_COUNT = 1u << 18;
-static MCTSHintEntry MCTSHintTable[MCTS_HINT_COUNT];
-static Move mcts_hint_probe(U64 key) {
-    if (!key) return 0;
-    const MCTSHintEntry& e = MCTSHintTable[key & (MCTS_HINT_COUNT - 1)];
-    return e.key == key ? e.move : 0;
-}
-static void mcts_hint_store(U64 key, Move move) {
-    if (!key || !move) return;
-    MCTSHintEntry& e = MCTSHintTable[key & (MCTS_HINT_COUNT - 1)];
-    e.key = key; e.move = move;
-}
-static void mcts_hint_clear() {
-    std::memset(MCTSHintTable, 0, sizeof(MCTSHintTable));
-}
-// Estimate root difficulty for time allocation; this is not an evaluation.
-struct RootComplexityFeatures {
-    double branching = 0.0;
-    double forcing = 0.0;
-    double looseMaterial = 0.0;
-    double kingPressure = 0.0;
-    double middlegame = 0.0;
-    double endgame = 0.0;
-    double pawnRace = 0.0;
-    double quietOptions = 0.0;
-    double tacticalRisk = 0.0;
-};
-
-static double king_zone_pressure(const Position& pos, int side) {
-    const int ksq = pos.king(side);
-    const int enemy = side ^ 1;
-    U64 zone = KingAtt[ksq] | bb(ksq);
-    double pressure = 0.0;
-    while (zone) {
-        const int sq = pop_lsb(zone);
-        const int attackers = popcount(pos.attackers_to(sq, pos.occ()) & pos.byColor[enemy]);
-        pressure += std::min(2, attackers);
-    }
-    return std::clamp(pressure / 12.0, 0.0, 1.0);
-}
-
-static double endgame_pawn_race_signal(const Position& pos) {
-    const int totalNpm = pos.npm(WHITE) + pos.npm(BLACK);
-    const double endgame = std::clamp((8000.0 - totalNpm) / 6000.0, 0.0, 1.0);
-    if (endgame <= 0.0) return 0.0;
-
-    double best = 0.0;
-    for (int c = 0; c < 2; ++c) {
-        U64 pawns = pos.pieces(c, PAWN);
-        while (pawns) {
-            const int sq = pop_lsb(pawns);
-            const int file = sq & 7, rank = sq >> 3;
-            const int advance = c == WHITE ? rank : 7 - rank;
-            bool enemyPawnAhead = false;
-            U64 enemyPawns = pos.pieces(c ^ 1, PAWN);
-            while (enemyPawns) {
-                const int esq = pop_lsb(enemyPawns);
-                const int erank = esq >> 3;
-                if (std::abs((esq & 7) - file) <= 1 &&
-                    (c == WHITE ? erank > rank : erank < rank)) {
-                    enemyPawnAhead = true;
-                    break;
-                }
-            }
-            if (!enemyPawnAhead)
-                best = std::max(best, (advance + 1) / 7.0);
-        }
-    }
-    return endgame * best;
-}
-
-static RootComplexityFeatures measure_root_complexity(
-    const Position& pos, const std::vector<RootMove>& moves) {
-    RootComplexityFeatures f;
-    const int n = (int)moves.size();
-    if (!n) return f;
-
-    int captures = 0, checks = 0, promotions = 0, quiet = 0;
-    for (const RootMove& rm : moves) {
-        const bool capture = pos.is_capture(rm.move);
-        const bool check = pos.gives_check(rm.move);
-        captures += capture;
-        checks += check;
-        promotions += mtype(rm.move) == PROMO;
-        quiet += !capture && !check && mtype(rm.move) != PROMO;
-    }
-
-    // Branching is only a weak signal: a normal opening has many legal moves,
-    // but that alone does not make the position strategically complex.
-    f.branching = std::clamp((double)(n - 8) / 24.0, 0.0, 1.0);
-    f.forcing = std::clamp((captures + 1.5 * checks + 2.0 * promotions) / std::max(1.0, (double)n), 0.0, 1.0);
-    f.quietOptions = (double)quiet / n;
-
-    // Count attacked valuable pieces, with extra weight for pieces that are undefended.
-    double attacked = 0.0, hanging = 0.0;
-    for (int side = 0; side < 2; ++side) {
-        for (int pt = KNIGHT; pt <= QUEEN; ++pt) {
-            U64 pieces = pos.pieces(side, pt);
-            while (pieces) {
-                const int sq = pop_lsb(pieces);
-                const bool enemyAttack = pos.attacked_by(sq, side ^ 1);
-                if (!enemyAttack) continue;
-                const double weight = pt == QUEEN ? 1.0 : pt == ROOK ? 0.75 : 0.45;
-                attacked += weight;
-                if (!pos.attacked_by(sq, side)) hanging += weight;
-            }
-        }
-    }
-    f.looseMaterial = std::clamp((attacked + 1.8 * hanging) / 7.0, 0.0, 1.0);
-
-    f.kingPressure = std::clamp(
-        0.5 * (king_zone_pressure(pos, WHITE) + king_zone_pressure(pos, BLACK))
-        + (pos.in_check() ? 0.35 : 0.0), 0.0, 1.0);
-
-    // StockZero's piece values give the initial position 16,604 total
-    // non-pawn centipawns. Normalize against that, then use a phase curve
-    // that is low in the full-material opening and in bare endgames, and
-    // peaks when enough material has been exchanged for middlegame play.
-    constexpr double INITIAL_NONPAWN_MATERIAL = 16604.0;
-    const double materialPhase = std::clamp(
-        (double)(pos.npm(WHITE) + pos.npm(BLACK)) / INITIAL_NONPAWN_MATERIAL,
-        0.0, 1.0);
-    f.middlegame = std::clamp(
-        4.0 * materialPhase * (1.0 - materialPhase), 0.0, 1.0);
-    f.endgame = std::clamp((0.42 - materialPhase) / 0.42, 0.0, 1.0);
-    f.pawnRace = endgame_pawn_race_signal(pos);
-
-    f.tacticalRisk = std::clamp(
-        0.48 * f.forcing + 0.30 * f.looseMaterial + 0.22 * f.kingPressure,
-        0.0, 1.0);
-    return f;
-}
-
-// A high score means many plausible quiet continuations and positional tension;
-// forcing tactics and immediate king danger shift work back toward PVS.
-static double estimate_root_complexity(
-    const Position& pos, const std::vector<RootMove>& moves) {
-    const RootComplexityFeatures f = measure_root_complexity(pos, moves);
-
-    // Quiet choices and branching matter only when the material phase says
-    // there is a genuine middlegame. Otherwise the initial position would
-    // look "complex" merely because it has many legal developing moves.
-    const double strategic =
-        0.25 * f.middlegame
-        + 0.12 * f.branching * f.middlegame
-        + 0.12 * f.quietOptions
-        + 0.20 * f.looseMaterial
-        + 0.11 * f.kingPressure
-        + 0.10 * f.endgame
-        + 0.10 * f.pawnRace;
-
-    // Tactical instability shifts work toward PVS rather than root MCTS.
-    const double tacticalAttenuation =
-        std::clamp(1.0 - 0.75 * f.tacticalRisk, 0.0, 1.0);
-    return std::clamp(strategic * tacticalAttenuation, 0.0, 1.0);
-}
 // Update eval instability.
 static double update_eval_instability(Value currentEval) {
     if (!HasPreviousRootEval) {
@@ -1414,58 +1250,6 @@ static double update_eval_instability(Value currentEval) {
     PreviousRootEval = currentEval;
 
     return EvalInstability;
-}
-// Adaptive root-MCTS allocation.
-// Complexity <= 0.25: PVS only. From 0.25 to 0.90, MCTS allocation
-// ramps smoothly from 0% to 100% of the configured simulation budget.
-// Tactical risk then attenuates the budget; being in check disables MCTS.
-// PVS remains the final search and verifies the selected root move.
-static int choose_mcts_budget(
-    const Position& pos,
-    const RootComplexityFeatures& f,
-    double complexity,
-    int maximum
-) {
-    if (maximum <= 0 || !OptAdaptiveMCTS)
-        return 0;
-
-    if (pos.in_check())
-        return 0;
-
-    constexpr double MCTS_START = 0.25;
-    constexpr double MCTS_FULL = 0.90;
-
-    double x = std::clamp(
-        (complexity - MCTS_START) /
-        (MCTS_FULL - MCTS_START),
-        0.0, 1.0
-    );
-
-    double strategicWeight = x * x * (3.0 - 2.0 * x);
-
-    // Endgames can be strategically difficult despite having few legal moves.
-    // Pawn races add a separate signal, while forcing/tactical positions still
-    // shift computation toward the verifying PVS search.
-    const double endgameWeight = std::clamp(
-        0.12 * f.endgame + 0.28 * f.pawnRace, 0.0, 0.40);
-    // Keep the endgame boost conservative: MCTS supplements PVS rather than
-    // consuming most of the move budget simply because material is low.
-    strategicWeight = std::max(strategicWeight,
-        std::min(0.30, endgameWeight * f.quietOptions));
-
-    // Carry root-evaluation uncertainty into simulation allocation.
-    strategicWeight *= 1.0 + 0.20 * EvalInstability;
-    strategicWeight = std::clamp(strategicWeight, 0.0, 1.0);
-
-    double tacticalWeight = std::clamp(
-        1.0 - 0.85 * f.tacticalRisk,
-        0.0, 1.0
-    );
-
-    return std::clamp(
-        (int)std::lround(maximum * strategicWeight * tacticalWeight),
-        0, maximum
-    );
 }
 
 struct Stack { Move cur = 0, excluded = 0, killers[2] = { 0, 0 }; Value eval = NONE; int16_t(*cont)[64] = nullptr; };
@@ -1520,7 +1304,7 @@ struct Thread {
         }
     }
     template <bool PV> Value search(Value alpha, Value beta, int depth, int ply, bool cutNode);
-    template <bool PV> Value qsearch(Value alpha, Value beta, int ply, bool mctsStore = false);
+    template <bool PV> Value qsearch(Value alpha, Value beta, int ply);
     void iterate();
     void print_info(int depth);
     void update_stats(Move best, int depth, int ply, Move* quiets, int nq, Move* caps, int nc);
@@ -1538,10 +1322,10 @@ std::string score_str(Value v) {
 // Staged move picker: TT move -> good captures -> killers -> counter -> quiets -> bad captures.
 // Moves are generated lazily, so a cutoff on the first move never pays for generating the rest.
 struct MovePicker {
-    enum { TT, CAP_INIT, GOOD_CAP, MCTS, K1, K2, CM, Q_INIT, QUIET, BAD_CAP, EV_INIT, EVASION, QC_INIT, QCAP, DONE };
+    enum { TT, CAP_INIT, GOOD_CAP, K1, K2, CM, Q_INIT, QUIET, BAD_CAP, EV_INIT, EVASION, QC_INIT, QCAP, DONE };
     Thread& th; Position& pos; int ply, stage, cur = 0, end = 0, nbad = 0, curBad = 0;
     bool qs, inCheck;
-    Move tt = 0, mcts = 0, cm = 0, ml[256], bad[256], given[4] = { 0, 0, 0, 0 };   // killer1, killer2, counter actually returned
+    Move tt = 0, cm = 0, ml[256], bad[256], given[4] = { 0, 0, 0, 0 };   // killer1, killer2, counter actually returned
     int sc[256];
     bool useCont1 = false;
     bool useCont2 = false;
@@ -1579,7 +1363,6 @@ MovePicker::MovePicker(Thread& t, int p, Move ttMove, bool qsearch) : th(t), pos
     inCheck = pos.in_check();
     if (ttMove && pos.pseudo_legal(ttMove) && (!qs || inCheck || (mtype(ttMove) == PROMO ? mpromo(ttMove) == QUEEN : pos.is_capture(ttMove)))) tt = ttMove;
     stage = TT;
-    if (!qs) mcts = mcts_hint_probe(pos.key());
     if (!qs && ply >= 1 && th.ss[ply - 1].cur && th.ss[ply - 1].cur != NULLMV) {
         Move pm = th.ss[ply - 1].cur; cm = th.counter[pos.board[mto(pm)]][mto(pm)];
 
@@ -1686,16 +1469,7 @@ Move MovePicker::next(bool skipQuiets) {
             if (!pos.see_ge(m, 0)) { bad[nbad++] = m; continue; }
             return m;
         }
-        stage = MCTS; break;
-    case MCTS:
-        stage = K1;
-        if (!skipQuiets && mcts && mcts != tt && mcts != given[0] && mcts != given[1] && mcts != cm &&
-            mcts != th.ss[ply].killers[0] && mcts != th.ss[ply].killers[1] &&
-            !pos.is_capture(mcts) && mtype(mcts) != PROMO && pos.pseudo_legal(mcts)) {
-            given[3] = mcts;
-            return mcts;
-        }
-        break;
+        stage = K1; break;
     case K1: case K2: {
         int idx = stage == K1 ? 0 : 1;
         Move k = th.ss[ply].killers[idx];
@@ -1808,6 +1582,7 @@ void Thread::print_info(int depth) {
         for (Move m : rm.pv) s += " " + move_str(m);
         puts(s.c_str());
     }
+    if (OptDebug) {
     printf("info string searchstats depth %d nodes %llu moves %llu avg_moves_per_node %.3f beta_cutoffs %llu first_move_cutoffs %llu first_move_rate %.2f%% tt_move_cutoffs %llu\n",
         depth,
         (unsigned long long)searchNodes,
@@ -1827,6 +1602,7 @@ void Thread::print_info(int depth) {
         (unsigned long long)qDelta, (unsigned long long)qSEE,
         (unsigned long long)qIllegal, (unsigned long long)qMoves,
         (unsigned long long)qEvasions);
+    }
     fflush(stdout);
 }
 void update_capture_history(
@@ -1881,9 +1657,9 @@ void Thread::update_stats(Move best, int depth, int ply, Move* quiets, int nq, M
     for (int i = 0; i < nc; i++) { Move c = caps[i]; int vic = mtype(c) == EP ? PAWN : ptype(pos.board[mto(c)]); upd(capHist[pos.board[mfrom(c)]][mto(c)][vic], -bonus); }
 }
 
-template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply, bool mctsStore) {
+template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply) {
     const Value alphaOriginal = alpha;
-    if (!QuietSearchOutput) ++qsNodes;
+    if (OptDebug) ++qsNodes;
     pvl[ply] = ply;
     count_node();
     if (Stop.load(std::memory_order_relaxed)) return 0;
@@ -1894,16 +1670,16 @@ template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply, bool 
         if (!has_legal_move(pos))
             return inCheck ? -MATE + ply : 0;
         if (inCheck) return 0;
-        if (!QuietSearchOutput) ++qsEvals;
+        if (OptDebug) ++qsEvals;
         return pos.evaluate();
     }
 
     TTData tt; U64 key = pos.key();
     TTable::Cl& tte = TT.at(key);   // computed once; reused by every probe/store below on this same key
     bool hit = TT.probe(tte, key, ply, tt);
-    if (hit) if (!QuietSearchOutput) ++qsTTHits;
+    if (hit) if (OptDebug) ++qsTTHits;
     if (!PV && hit && tt.score != NONE && ((tt.bound & B_LOWER && tt.score >= beta) || (tt.bound & B_UPPER && tt.score <= alpha))) {
-        if (!QuietSearchOutput) ++qsTTCutoffs;
+        if (OptDebug) ++qsTTCutoffs;
         return tt.score;
     }
 
@@ -1912,12 +1688,12 @@ template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply, bool 
     else {
         Value ev;
         if (hit && tt.eval != NONE) ev = tt.eval;
-        else { if (!QuietSearchOutput) ++qsEvals; ev = pos.evaluate(); }
+        else { if (OptDebug) ++qsEvals; ev = pos.evaluate(); }
         best = ev;
         if (hit && tt.score != NONE && !(tt.bound == B_NONE) && ((tt.score > ev && (tt.bound & B_LOWER)) || (tt.score < ev && (tt.bound & B_UPPER)))) best = tt.score;
         if (best >= beta) {
             if (!has_legal_move(pos)) return 0;
-            if (!hit) TT.store(tte, key, best, ev, 0, B_LOWER, false, 0, ply, mctsStore);
+            if (!hit) TT.store(tte, key, best, ev, 0, B_LOWER, false, 0, ply);
             return best;
         }
         if (best > alpha) alpha = best;
@@ -1926,21 +1702,21 @@ template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply, bool 
     MovePicker mp(*this, ply, hit ? tt.move : 0, true);
     Move bestMove = 0, m; int moves = 0;
     while ((m = mp.next()) != 0) {
-        if (!pos.legal(m)) { if (!QuietSearchOutput) ++qsIllegalMoves; continue; }
+        if (!pos.legal(m)) { if (OptDebug) ++qsIllegalMoves; continue; }
         moves++;
-        if (inCheck) if (!QuietSearchOutput) ++qsCheckEvasions;
+        if (inCheck) if (OptDebug) ++qsCheckEvasions;
         if (!inCheck && best > -TBWIN_IN_MAX) {
             if (mtype(m) != PROMO && futBase + PieceValue[mtype(m) == EP ? PAWN : ptype(pos.board[mto(m)])] <= alpha && !pos.gives_check(m)) {
-                if (!QuietSearchOutput) ++qsDeltaPrunes;
+                if (OptDebug) ++qsDeltaPrunes;
                 best = std::max(best, std::min(futBase, alpha));
                 continue;
             }
-            if (!pos.see_ge(m, 0)) { if (!QuietSearchOutput) ++qsSEEPrunes; continue; }
+            if (!pos.see_ge(m, 0)) { if (OptDebug) ++qsSEEPrunes; continue; }
         }
-        if (!QuietSearchOutput) ++qsMovesSearched;
+        if (OptDebug) ++qsMovesSearched;
         PREFETCH(&TT.at(pos.key_after(m)));
         pos.do_move(m);
-        Value v = -qsearch<PV>(-beta, -alpha, ply + 1, mctsStore);
+        Value v = -qsearch<PV>(-beta, -alpha, ply + 1);
         pos.undo_move();
         if (Stop.load(std::memory_order_relaxed)) return 0;
         if (v > best) {
@@ -1959,14 +1735,14 @@ template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply, bool 
     // ordinary static evaluation.
     if (!inCheck && !moves && !has_legal_move(pos))
         return 0;
-    TT.store(tte, key, best, NONE, 0, best >= beta ? B_LOWER : best <= alphaOriginal ? B_UPPER : B_EXACT, false, bestMove, ply, mctsStore);
+    TT.store(tte, key, best, NONE, 0, best >= beta ? B_LOWER : best <= alphaOriginal ? B_UPPER : B_EXACT, false, bestMove, ply);
     return best;
 }
 
 template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int ply, bool cutNode) {
     const bool root = ply == 0;
     if (depth <= 0) return qsearch<PV>(alpha, beta, ply);
-    if (!QuietSearchOutput) ++diagSearchNodes;
+    if (OptDebug) ++diagSearchNodes;
     pvl[ply] = ply;
     count_node();
     if (Stop.load(std::memory_order_relaxed)) return 0;
@@ -2116,11 +1892,11 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
                 const bool historyGood = histScore >= 3000;
                 const int lateMoveThreshold = (3 + depth * depth) / (2 - improving);
                 if (!PV && moveCount >= lateMoveThreshold && !historyGood) {
-                    if (!QuietSearchOutput) ++diagLmpPrunes;
+                    if (OptDebug) ++diagLmpPrunes;
                     continue;
                 }
                 if (lmrDepth < 7 && histScore < -3000 * depth) {
-                    if (!QuietSearchOutput) ++diagHistoryPrunes;
+                    if (OptDebug) ++diagHistoryPrunes;
                     continue;
                 }
 
@@ -2128,20 +1904,20 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
                 const int futilityMargin = OptFutilityBase
                     + 150 * lmrDepth + historyFutility;
                 if (lmrDepth < 8 && eval + futilityMargin <= alpha) {
-                    if (!QuietSearchOutput) ++diagFutilityPrunes;
+                    if (OptDebug) ++diagFutilityPrunes;
                     continue;
                 }
 
                 const int historySee = std::clamp(histScore / 64, -80, 80);
                 const int seeThreshold = -30 * lmrDepth * lmrDepth - historySee;
                 if (!pos.see_ge(m, seeThreshold)) {
-                    if (!QuietSearchOutput) ++diagSeePrunes;
+                    if (OptDebug) ++diagSeePrunes;
                     continue;
                 }
                 if (historyGood && !QuietSearchOutput) ++diagHistoryProtected;
             }
             else if (!pos.see_ge(m, -190 * depth)) {
-                if (!QuietSearchOutput) ++diagSeePrunes;
+                if (OptDebug) ++diagSeePrunes;
                 continue;
             }
         }
@@ -2161,7 +1937,7 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
         else if (givesCheck) ext = 1;
         newDepth += ext;
 
-        if (!QuietSearchOutput) ++diagMovesSearched; // Count only moves that survive pruning and enter search.
+        if (OptDebug) ++diagMovesSearched; // Count only moves that survive pruning and enter search.
         ss[ply].cur = m; ss[ply].cont = cont[pc][t];
         PREFETCH(&TT.at(pos.key_after(m)));
         pos.do_move(m);
@@ -2244,9 +2020,9 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
                 bestMove = m;
                 if (PV) { pvt[ply][ply] = m; for (int k = ply + 1; k < pvl[ply + 1]; k++) pvt[ply][k] = pvt[ply + 1][k]; pvl[ply] = std::max(pvl[ply + 1], ply + 1); }
                 if (v >= beta) {
-                    if (!QuietSearchOutput) ++diagBetaCutoffs;
-                    if (moveCount == 1) if (!QuietSearchOutput) ++diagFirstMoveCutoffs;
-                    if (!root && m == ttMove) if (!QuietSearchOutput) ++diagTTMoveCutoffs;
+                    if (OptDebug) ++diagBetaCutoffs;
+                    if (moveCount == 1) if (OptDebug) ++diagFirstMoveCutoffs;
+                    if (!root && m == ttMove) if (OptDebug) ++diagTTMoveCutoffs;
                     break;
                 }
                 alpha = v;
@@ -2314,14 +2090,14 @@ void Thread::iterate() {
             }
             while (true) {
                 Value v = search<true>(alpha, beta, rootDepth, 0, false);
-                std::stable_sort(rootMoves.begin() + pvIdx, rootMoves.end(), [](const RootMove& a, const RootMove& b) { return a.score > b.score || (a.score == b.score && (a.prev > b.prev || (a.prev == b.prev && a.mctsVisits > b.mctsVisits))); });
+                std::stable_sort(rootMoves.begin() + pvIdx, rootMoves.end(), [](const RootMove& a, const RootMove& b) { return a.score > b.score || (a.score == b.score && a.prev > b.prev); });
                 if (Stop) break;
                 if (v <= alpha) { beta = (alpha + beta) / 2; alpha = std::max(v - delta, -INF); }
                 else if (v >= beta) beta = std::min(v + delta, INF);
                 else break;
                 delta += delta / 3 + 5;
             }
-            std::stable_sort(rootMoves.begin(), rootMoves.begin() + pvIdx + 1, [](const RootMove& a, const RootMove& b) { return a.score > b.score || (a.score == b.score && (a.prev > b.prev || (a.prev == b.prev && a.mctsVisits > b.mctsVisits))); });
+            std::stable_sort(rootMoves.begin(), rootMoves.begin() + pvIdx + 1, [](const RootMove& a, const RootMove& b) { return a.score > b.score || (a.score == b.score && a.prev > b.prev); });
             if (id == 0 && (Stop || pvIdx + 1 == multiPV)) print_info(rootDepth);
         }
         if (!Stop) completedDepth = rootDepth;
@@ -2348,468 +2124,7 @@ void Thread::iterate() {
 }
 
 // ----------------------------------------------------------------------------
-// StockZero experimental root PUCT.
-// Uses NNUE evaluations as leaf values and normalized heuristic move priors.
-// PUCT guides tree selection; PVS remains the final authority and verifies root moves.
-// This is heuristic-prior PUCT, NOT an AlphaZero learned policy/value network.
-// ----------------------------------------------------------------------------
 // ===== END src/search/search.cpp =====
-
-// ===== BEGIN src/search/mcts.cpp =====
-// MCTS nodes, expansion, selection, simulations, and root integration.
-// Compiled into the single engine translation unit by ../amalgamate.py.
-struct MCTSNode {
-    MCTSNode* parent = nullptr;
-    Move move = 0;
-    int side = WHITE;
-    U64 key = 0;
-    int visits = 0;
-    double valueSum = 0.0; // always from the root side's perspective
-    double valueSqSum = 0.0;
-    float prior = 1.0f;
-    bool expanded = false;
-    std::vector<std::pair<Move, float>> unexpanded;
-    std::vector<MCTSNode*> children;
-};
-
-static float mcts_move_weight(const Position& p, Move m) {
-    float score = 0.0f;
-    int victim = mtype(m) == EP ? PAWN : ptype(p.board[mto(m)]);
-    if (victim) score += 0.7f + std::min(1.0f, PieceValue[victim] / 2600.0f);
-    if (mtype(m) == PROMO) score += 1.5f + PieceValue[mpromo(m)] / 2600.0f;
-    if (p.gives_check(m)) score += 0.8f;
-    if (!victim && mtype(m) != PROMO) {
-        int f = mfrom(m), t = mto(m);
-        int center = 6 - (std::abs(3 - (t & 7)) + std::abs(3 - (t >> 3)));
-        score += 0.035f * center;
-        if (ptype(p.board[f]) == KNIGHT || ptype(p.board[f]) == BISHOP) score += 0.08f;
-    }
-    return score;
-}
-
-static float mcts_pvs_prior(
-    Thread& worker,
-    const Position& pos,
-    Move move,
-    int depth = 2
-) {
-    // Run a genuine shallow alpha-beta/PVS search from the child position.
-    // The returned score is converted back to the root side's perspective.
-    worker.pos.copy_from(pos);
-    worker.pos.do_move(move);
-
-    for (auto& frame : worker.stackArr) {
-        frame = Stack();
-        frame.cont = &worker.cont[0][0][0];
-    }
-    worker.pvIdx = 0;
-    worker.nmpMinPly = 0;
-    worker.selDepth = 0;
-
-    const Value childScore =
-        worker.search<false>(-INF, INF, depth, 1, false);
-    const double rootScore =
-        -(double)childScore * 100.0 / PAWN_CP;
-
-    return (float)rootScore;
-}
-
-static void mcts_expand(
-    MCTSNode& node,
-    Position& pos,
-    bool root,
-    const std::vector<RootMove>& rootMoves,
-    Thread& worker,
-    i64 deadline = 0
-) {
-    node.expanded = true;
-
-    if (root) {
-        std::vector<std::pair<Move, float>> moves;
-        std::vector<double> scores(rootMoves.size(), 0.0);
-        std::vector<size_t> candidateOrder(rootMoves.size());
-
-        moves.reserve(rootMoves.size());
-
-        // Stage 1: cheaply evaluate every legal root move with NNUE.
-        // Scores are stored from the root side's perspective.
-        for (size_t i = 0; i < rootMoves.size(); ++i) {
-            worker.pos.copy_from(pos);
-            worker.pos.do_move(rootMoves[i].move);
-            scores[i] = -(double)worker.pos.evaluate() * 100.0 / PAWN_CP;
-            candidateOrder[i] = i;
-        }
-
-        // Stage 2: only spend PVS work on the strongest NNUE candidates.
-        std::stable_sort(
-            candidateOrder.begin(),
-            candidateOrder.end(),
-            [&](size_t a, size_t b) { return scores[a] > scores[b]; }
-        );
-
-        const size_t candidateCount = std::min<size_t>(
-            rootMoves.size(), 3
-        );
-
-        // Stage 3: replace the cheap estimate with a genuine shallow PVS
-        // score for each selected candidate. Check the shared MCTS deadline
-        // before every search so unsearched moves keep their NNUE estimate.
-        size_t pvsScored = 0;
-        for (size_t j = 0; j < candidateCount; ++j) {
-            if (Stop.load(std::memory_order_relaxed) ||
-                (deadline && now_ms() >= deadline))
-                break;
-
-            const size_t index = candidateOrder[j];
-            scores[index] = mcts_pvs_prior(
-                worker, pos, rootMoves[index].move, 2
-            );
-            ++pvsScored;
-        }
-
-        // Stage 4: use PVS scores for searched candidates and retain NNUE
-        // scores for every other move, then normalize the full move set.
-        double maxScore = *std::max_element(scores.begin(), scores.end());
-        double total = 0.0;
-
-        for (size_t i = 0; i < rootMoves.size(); ++i) {
-            const double exponent = std::clamp(
-                (scores[i] - maxScore) / 180.0,
-                -10.0,
-                0.0
-            );
-            const float prior = (float)std::exp(exponent);
-            moves.emplace_back(rootMoves[i].move, prior);
-            total += prior;
-        }
-
-        if (total > 0.0) {
-            for (auto& entry : moves)
-                entry.second = (float)(entry.second / total);
-        }
-
-        if (!QuietSearchOutput)
-            printf("info string StockZero MCTS priors: NNUE %zu moves, PVS %zu/%zu candidates\\n",
-                rootMoves.size(), pvsScored, candidateCount);
-
-        node.unexpanded = std::move(moves);
-    }
-    else {
-        Move ml[256];
-        int n = pos.gen(ml, GEN_ALL);
-
-        std::vector<std::pair<Move, float>> moves;
-        moves.reserve(n);
-
-        float total = 0.0f;
-
-        for (int i = 0; i < n; ++i) {
-            if (!pos.legal(ml[i]))
-                continue;
-
-            float weight = std::exp(std::clamp(
-                mcts_move_weight(pos, ml[i]),
-                -2.0f,
-                3.0f
-            ));
-
-            moves.emplace_back(ml[i], weight);
-            total += weight;
-        }
-
-        if (total > 0.0f) {
-            for (auto& entry : moves)
-                entry.second /= total;
-        }
-
-        node.unexpanded = std::move(moves);
-    }
-}
-static double mcts_leaf_value(
-    Thread& worker,
-    const Position& pos,
-    int rootSide,
-    int ply,
-    int depth
-) {
-    // Reuse exact TT results; otherwise run full-window QSearch and publish
-    // only depth-zero QSearch bounds, never raw static NNUE scores.
-    (void)depth;
-
-    if (pos.is_draw(ply))
-        return 0.0;
-
-    // QSearch detects checkmate and stalemate without a separate full move scan.
-    worker.pos.copy_from(pos);
-    TTData cached;
-    const U64 key = pos.key();
-    const bool hit = TT.probe(TT.at(key), key, ply, cached);
-    Value qscore;
-    if (hit && cached.score != NONE && cached.bound == B_EXACT) {
-        qscore = cached.score;
-    } else {
-        qscore = worker.qsearch<true>(-INF, INF, ply, true);
-        if (Stop.load(std::memory_order_relaxed)) return 0.0;
-    }
-    double cp = (double)qscore * 100.0 / PAWN_CP;
-    if (pos.side != rootSide) cp = -cp;
-    return std::tanh(cp / 650.0);
-}
-
-static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMoves,
-    int simulations, bool timeLimited) {
-    if (simulations <= 0 || rootMoves.size() < 2) return;
-    const int rootSide = rootPos.side;
-    std::mt19937_64 rng(rootPos.key() ^ (U64)simulations ^ 0x53544F434B5A4552ULL);
-    MCTSNode root;
-    root.side = rootSide;
-    root.key = rootPos.key();
-    Position sim(1024);
-    sim.copy_from(rootPos);
-    std::deque<MCTSNode> nodeArena;
-
-    // Keep the MCTS helper worker alive across searches instead of allocating
-    // and destroying its large history tables on every move.
-    static std::unique_ptr<Thread> leafWorker = std::make_unique<Thread>(1);
-
-    // Start the clock before root PVS-prior generation. Those searches are
-    // part of MCTS work and must consume the same budget as simulations.
-    const i64 began = now_ms();
-    // MCTS receives 20% of the optimum move budget for its strategic overview.
-    const i64 budget = timeLimited
-        ? std::max<i64>(1, OptimumTime / 5)
-        : 25;
-    const i64 deadline = began + budget;
-    mcts_expand(
-        root,
-        sim,
-        true,
-        rootMoves,
-        *leafWorker,
-        deadline
-    );
-    int completed = 0;
-
-    for (int it = 0; it < simulations; ++it) {
-        if (Stop.load(std::memory_order_relaxed)) break;
-        if (now_ms() >= deadline) break;
-        MCTSNode* node = &root;
-        int ply = 0;
-
-        while (node->expanded && node->unexpanded.empty() && !node->children.empty() && ply < 64) {
-            const double sign = node->side == rootSide ? 1.0 : -1.0;
-            const double rootN = std::sqrt((double)std::max(1, node->visits));
-            const double mean = node->visits
-                ? node->valueSum / node->visits : 0.0;
-            const double variance = node->visits
-                ? std::max(0.0, node->valueSqSum / node->visits - mean * mean)
-                : 1.0;
-            // Increase exploration when outcomes at this node are uncertain;
-            // settle toward the base constant as the value estimate stabilizes.
-            const double cpuct = 1.10 + 0.65 * std::sqrt(variance);
-            MCTSNode* best = nullptr;
-            double bestScore = -1e100;
-            for (MCTSNode* child : node->children) {
-                double q = child->visits ? child->valueSum / child->visits : 0.0;
-                double u = cpuct * child->prior * rootN / (1.0 + child->visits);
-                double score = sign * q + u;
-                if (score > bestScore) { bestScore = score; best = child; }
-            }
-            if (!best) break;
-            sim.do_move(best->move);
-            node = best;
-            ++ply;
-            if (sim.is_draw(ply)) break;
-        }
-
-        double value = 0.0;
-        if (sim.is_draw(ply)) {
-            value = 0.0;
-        }
-        else if (ply >= 64) {
-            value = mcts_leaf_value(*leafWorker, sim, rootSide, ply, 3);
-        }
-        else {
-            if (!node->expanded) mcts_expand(
-                *node,
-                sim,
-                false,
-                rootMoves,
-                *leafWorker
-            );
-            if (node->unexpanded.empty()) {
-                value = mcts_leaf_value(*leafWorker, sim, rootSide, ply, 3);
-            }
-            else {
-                // Sample an unexpanded move by its normalized prior.
-                double r = std::generate_canonical<double, 32>(rng), acc = 0.0;
-                size_t chosen = node->unexpanded.size() - 1;
-                for (size_t j = 0; j < node->unexpanded.size(); ++j) {
-                    acc += node->unexpanded[j].second;
-                    if (r <= acc) { chosen = j; break; }
-                }
-                Move m = node->unexpanded[chosen].first;
-                float prior = node->unexpanded[chosen].second;
-                node->unexpanded[chosen] = node->unexpanded.back();
-                node->unexpanded.pop_back();
-                sim.do_move(m);
-                ++ply;
-                nodeArena.emplace_back();
-                MCTSNode* childRaw = &nodeArena.back();
-                childRaw->parent = node;
-                childRaw->move = m;
-                childRaw->side = sim.side;
-                childRaw->key = sim.key();
-                childRaw->prior = prior;
-                node->children.emplace_back(childRaw);
-                node = childRaw;
-                value = mcts_leaf_value(*leafWorker, sim, rootSide, ply, 3);
-            }
-        }
-
-        for (MCTSNode* cur = node; cur; cur = cur->parent) {
-            ++cur->visits;
-            cur->valueSum += value;
-            cur->valueSqSum += value * value;
-        }
-        ++completed;
-
-        // Undo every move made during this simulation. Position::undo_move()
-        // restores board, side-to-move, and the prior NNUE accumulator state.
-        for (int undo = 0; undo < ply; ++undo)
-            sim.undo_move();
-    }
-
-    // Publish the most-visited child for every explored position as an advisory hint.
-    auto publish_hint = [](const MCTSNode& node) {
-        const MCTSNode* best = nullptr;
-        for (const MCTSNode* child : node.children)
-            if (!best || child->visits > best->visits) best = child;
-        if (best && node.key) mcts_hint_store(node.key, best->move);
-    };
-    publish_hint(root);
-    for (const MCTSNode& node : nodeArena) publish_hint(node);
-
-    if (root.children.empty()) return;
-
-    // Preserve MCTS visit counts on root moves so alpha-beta can use them
-    // as a tie-breaker throughout iterative deepening. Alpha-beta scores
-    // and previous-iteration scores always take priority.
-    for (RootMove& rm : rootMoves) {
-        rm.mctsVisits = 0;
-        for (const MCTSNode* child : root.children) {
-            if (child->move == rm.move) {
-                rm.mctsVisits = child->visits;
-                break;
-            }
-        }
-    }
-
-    std::stable_sort(rootMoves.begin(), rootMoves.end(),
-        [](const RootMove& a, const RootMove& b) {
-            return a.mctsVisits > b.mctsVisits;
-        });
-    if (!QuietSearchOutput)
-        printf("info string StockZero PUCT: %d/%d simulations, shallow-PVS root priors\n", completed, simulations);
-}
-
-// ----------------------------------------------------------------------------
-//  Search driver / UCI
-// ----------------------------------------------------------------------------
-Position RootPos(8192);
-std::thread SearchThread;
-
-void setup_time(int us) {
-    StartTime = now_ms();
-    UseTime = false;
-    if (LIM.infinite) return;
-    if (LIM.movetime) { UseTime = true; OptimumTime = MaximumTime = std::max<i64>(1, LIM.movetime - OptOverhead); return; }
-    if (LIM.timeGiven) {   // a clock was sent: even 0 or negative means 'move now', never 'think forever'
-        UseTime = true;
-        i64 mtg = LIM.movestogo ? std::min(LIM.movestogo, 50) : 40;
-        i64 avail = std::max<i64>(1, LIM.time[us] - OptOverhead);
-        OptimumTime = std::min<i64>(avail * 8 / 10, avail / mtg + LIM.inc[us] * 3 / 4);
-        if (OptPonder) OptimumTime += OptimumTime / 4;
-        MaximumTime = std::min<i64>(avail * 8 / 10, OptimumTime * 2);
-        OptimumTime = std::max<i64>(1, std::min(OptimumTime, MaximumTime));
-    }
-}
-
-void start_search() {
-    Stop = false; TT.gen++; TBHits = 0;
-    mcts_hint_clear();
-    int us = RootPos.side;
-    std::vector<RootMove> rms;
-    {
-        Move ml[256]; int n = RootPos.gen(ml, GEN_ALL);
-        for (int i = 0; i < n; i++) {
-            if (!RootPos.legal(ml[i])) continue;
-            if (!LIM.searchmoves.empty() && std::find(LIM.searchmoves.begin(), LIM.searchmoves.end(), ml[i]) == LIM.searchmoves.end()) continue;
-            RootMove rm; rm.move = ml[i]; rms.push_back(rm);
-        }
-    }
-    if (rms.empty()) { puts("info depth 0 score mate 0"); puts("bestmove 0000"); fflush(stdout); return; }
-#ifdef USE_FATHOM
-    if (TBLargestPieces && popcount(RootPos.occ()) <= TBLargestPieces && !RootPos.castling()) {
-        unsigned res[TB_MAX_MOVES];
-        unsigned r = tb_probe_root(RootPos.byColor[0], RootPos.byColor[1], RootPos.byType[KING], RootPos.byType[QUEEN], RootPos.byType[ROOK], RootPos.byType[BISHOP],
-            RootPos.byType[KNIGHT], RootPos.byType[PAWN], RootPos.rule50(), 0, RootPos.ep() < 0 ? 0 : RootPos.ep(), us == WHITE, res);
-        if (r != TB_RESULT_FAILED) {
-            unsigned wdl0 = TB_GET_WDL(res[0]), dtz0 = TB_GET_DTZ(res[0]);
-            std::vector<RootMove> keep;
-            for (int i = 0; i < TB_MAX_MOVES && res[i] != TB_RESULT_FAILED; i++) {
-                if (TB_GET_WDL(res[i]) != wdl0 || (wdl0 == TB_WIN && TB_GET_DTZ(res[i]) != dtz0)) continue;
-                unsigned pr = TB_GET_PROMOTES(res[i]);
-                int pt = pr == TB_PROMOTES_QUEEN ? QUEEN : pr == TB_PROMOTES_ROOK ? ROOK : pr == TB_PROMOTES_BISHOP ? BISHOP : pr == TB_PROMOTES_KNIGHT ? KNIGHT : 0;
-                for (auto& rm : rms) if (mfrom(rm.move) == (int)TB_GET_FROM(res[i]) && mto(rm.move) == (int)TB_GET_TO(res[i]) && (mtype(rm.move) == PROMO ? mpromo(rm.move) : 0) == pt) keep.push_back(rm);
-            }
-            if (!keep.empty()) { rms = keep; TBHits += rms.size(); }
-        }
-    }
-#endif
-    setup_time(us);
-
-    const RootComplexityFeatures rootFeatures =
-        measure_root_complexity(RootPos, rms);
-
-    SearchComplexity = estimate_root_complexity(RootPos, rms);
-
-    const int mctsBudget = choose_mcts_budget(
-        RootPos, rootFeatures, SearchComplexity, OptMCTSSimulations
-    );
-    if (OptUseMCTS && mctsBudget > 0) {
-        if (!QuietSearchOutput)
-            printf("info string StockZero adaptive PUCT: complexity %.2f, simulations %d/%d\n",
-                SearchComplexity, mctsBudget, OptMCTSSimulations);
-        //gang gang hahahahah
-        run_root_mcts(RootPos, rms, mctsBudget, UseTime);
-    }
-    while ((int)Threads.size() < OptThreads) Threads.emplace_back(new Thread((int)Threads.size()));
-    while ((int)Threads.size() > OptThreads) Threads.pop_back();
-    for (auto& t : Threads) { t->pos.copy_from(RootPos); t->rootMoves = rms; t->nodes = 0; t->localNodes = 0; t->completedDepth = 0; }
-    std::vector<std::thread> helpers;
-    for (size_t i = 1; i < Threads.size(); i++) helpers.emplace_back([i] { Threads[i]->iterate(); });
-    Threads[0]->iterate();
-    while (!Stop && (Pondering || LIM.infinite)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    Stop = true;
-    for (auto& h : helpers) h.join();
-    Thread* best = Threads[0].get();
-    for (auto& t : Threads) if (t->completedDepth > best->completedDepth && t->rootMoves[0].score >= best->rootMoves[0].score - 20 && t->rootMoves[0].score != -INF) best = t.get();
-    if (best != Threads[0].get()) best->print_info(best->completedDepth);
-    const RootMove& rm = best->rootMoves[0];
-    std::string out = "bestmove " + move_str(rm.move);
-    if (rm.pv.size() > 1) out += " ponder " + move_str(rm.pv[1]);
-    if (!QuietSearchOutput) { puts(out.c_str()); fflush(stdout); }
-}
-
-
-// ----------------------------------------------------------------------------
-// Native SPSA tuner. It pits two perturbed parameter sets against each other
-// in paired self-play games (each set gets White once), then updates all
-// parameters simultaneously. This is a compact local tuner, not a replacement
-// for large distributed Fishtest runs.
-// ----------------------------------------------------------------------------
-// ===== END src/search/mcts.cpp =====
 
 // ===== BEGIN src/uci/uci.cpp =====
 // Tuning, NNUE selection/loading, UCI commands, and benchmark helpers.
@@ -3078,7 +2393,7 @@ void uci_loop() {
         if (tok == "uci") {
             puts("id name StockZero experimental 0.1\nid author StockZero project");
             printf("option name Hash type spin default 64 min 1 max 65536\noption name Threads type spin default 1 min 1 max 512\n"
-                "option name MultiPV type spin default 1 min 1 max 256\noption name Ponder type check default true\noption name AdaptiveTime type check default true\n"
+                "option name MultiPV type spin default 1 min 1 max 256\noption name Ponder type check default true\noption name AdaptiveTime type check default true\noption name Debug type check default false\n"
                 "option name Move Overhead type spin default 30 min 0 max 5000\noption name EvalFile type string default %s\n"
                 "option name SyzygyPath type string default <empty>\noption name SyzygyProbeDepth type spin default 1 min 1 max 100\n"
                 "option name NullMoveMinMaterial type spin default 1300 min 0 max 8000\n"
@@ -3089,14 +2404,13 @@ void uci_loop() {
                 "option name ProbCutMargin type spin default 190 min 50 max 400\n"
                 "option name FutilityBase type spin default 140 min 50 max 300\n"
                 "option name AllowExperimentalNet type check default true\n"
-                "option name UseMCTS type check default true\n"
-                "option name AdaptiveMCTS type check default true\n"
-                "option name MCTSSimulations type spin default 256 min 0 max 100000\n"
+
+
                 "option name Clear Hash type button\n", OptEvalFile.c_str());
             puts("uciok");
         }
         else if (tok == "isready") puts("readyok");
-        else if (tok == "help") puts("info string StockZero: PVS + NNUE with experimental root MCTS; options UseMCTS and MCTSSimulations. Native tuner: tune <iterations> <paired-games-per-iteration> <depth>");
+        else if (tok == "help") puts("info string StockZero: Alpha-Beta/PVS search with NNUE evaluation. Native tuner: tune <iterations> <paired-games-per-iteration> <depth>");
         else if (tok == "ucinewgame") { wait_search(); TT.clear(); for (auto& t : Threads) t->clear_history(); }
         else if (tok == "setoption") {
             std::string w, name, val;
@@ -3110,6 +2424,7 @@ void uci_loop() {
             else if (name == "MultiPV") OptMultiPV = std::clamp(I(), 1, 256);
             else if (name == "Ponder") OptPonder = val == "true";
             else if (name == "AdaptiveTime") OptAdaptiveTime = val == "true";
+            else if (name == "Debug") OptDebug = val == "true";
             else if (name == "Move Overhead") OptOverhead = I();
             else if (name == "SyzygyProbeDepth") OptSyzProbeDepth = I();
             else if (name == "NullMoveMinMaterial") OptNullMinMaterial = std::clamp(I(), 0, 8000);
@@ -3122,9 +2437,6 @@ void uci_loop() {
             else if (name == "SyzygyPath") { OptSyzPath = val; init_syzygy(); }
             else if (name == "EvalFile") { OptEvalFile = val; load_nnue(); }
             else if (name == "AllowExperimentalNet") { OptAllowV16 = val == "true"; load_nnue(); }
-            else if (name == "UseMCTS") OptUseMCTS = val == "true";
-            else if (name == "AdaptiveMCTS") OptAdaptiveMCTS = val == "true";
-            else if (name == "MCTSSimulations") OptMCTSSimulations = std::clamp(I(), 0, 100000);
             else if (name == "Clear Hash") TT.clear();
         }
         else if (tok == "position") {
@@ -3180,6 +2492,7 @@ void uci_loop() {
             printf("gui board %s side %c check %d reps %d fifty %d insuf %d legal%s\n", b.c_str(), RootPos.side == WHITE ? 'w' : 'b', (int)RootPos.in_check(), reps, RootPos.rule50(), insuf, lg.c_str());
         }
         else if (tok == "eval") printf("info string eval (side to move) = %d cp\n", RootPos.evaluate() * 100 / PAWN_CP);
+
         else if (tok == "perft") { int d = 1; is >> d; i64 t0 = now_ms(); U64 n = perft(RootPos, d); i64 el = std::max<i64>(1, now_ms() - t0); printf("nodes %llu time %lld nps %lld\n", (unsigned long long)n, (long long)el, (long long)(n * 1000 / el)); }
         else if (tok == "bench") {
             int d = 8; is >> d;
@@ -3187,10 +2500,8 @@ void uci_loop() {
             i64 t0 = now_ms();
             wait_search();
 
-            // A bench run should measure alpha-beta itself, not root MCTS startup.
-            const bool oldMCTS = OptUseMCTS;
+            // A bench run should measure alpha-beta itself, directly.
             const bool oldQuiet = QuietSearchOutput;
-            OptUseMCTS = false;
             QuietSearchOutput = true;
 
             int positionIndex = 0;
@@ -3217,11 +2528,10 @@ void uci_loop() {
                     (long long)(positionNodes * 1000 / positionMs));
             }
 
-            OptUseMCTS = oldMCTS;
             QuietSearchOutput = oldQuiet;
 
             const i64 elapsed = std::max<i64>(1, now_ms() - t0);
-            printf("\n===========================\nAlpha-beta depth : %d\nMCTS             : disabled for benchmark\nTotal time (ms)  : %lld\nNodes searched   : %llu\nNodes/second     : %lld\n",
+            printf("\n===========================\nAlpha-beta depth : %d\nSearch            : Alpha-Beta/PVS only\nTotal time (ms)  : %lld\nNodes searched   : %llu\nNodes/second     : %lld\n",
                 d, (long long)elapsed, (unsigned long long)total,
                 (long long)(total * 1000 / elapsed));
         }

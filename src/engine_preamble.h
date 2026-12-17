@@ -19,7 +19,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstddef>
-#include <deque>
 #if defined(__AVX2__)
 #include <immintrin.h>
 #endif
@@ -36,17 +35,6 @@
 #include <string>
 #include <thread>
 #include <vector>
-#ifdef USE_LEELA
-#include <opencv2/dnn.hpp>
-#include <zlib.h>
-#include <mutex>
-#endif
-#ifdef EMBED_LEELA
-extern "C" {
-    extern const unsigned char leela_blob[];
-    extern const unsigned long long leela_blob_size;
-}
-#endif
 #ifdef _WIN32
 #include <windows.h>
 #else
