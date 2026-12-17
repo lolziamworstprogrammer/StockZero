@@ -1,4 +1,4 @@
-# StockZero source layout
+# StockZero AB-only source layout
 
 StockZero is maintained as `.cpp` / `.h` module pairs and then amalgamated
 into one standalone `engine.cpp` for easy distribution and the existing
@@ -7,15 +7,14 @@ single-file build workflow.
 ## Modules
 
 - `core/types_attacks.cpp/.h` — shared types, bitboards, attack tables, and Zobrist data.
-- `nnue/nnue_halfkp.cpp/.h` — HalfKP NNUE loading, accumulator operations, and evaluation.
+- `nnue/nnue_halfkp.cpp/.h` — NNUE loading, accumulator operations, and evaluation.
 - `position/position_movegen.cpp/.h` — position/state representation, make/undo, legality, and move generation.
 - `core/transposition.cpp/.h` — transposition table, search limits, and shared search configuration.
-- `search/search.cpp/.h` — PVS/alpha-beta search, move ordering, histories, threads, and root search.
-- `search/mcts.cpp/.h` — MCTS nodes, expansion, selection, simulations, and root integration.
+- `search/search.cpp/.h` — Alpha-Beta/PVS search, move ordering, histories, threads, and root search.
 - `uci/uci.cpp/.h` — tuning, NNUE selection/loading, UCI commands, and benchmark helpers.
 
 Supporting files:
-- `engine_preamble.h` — standard/platform includes and optional backend setup.
+- `engine_preamble.h` — standard/platform includes and optional Syzygy setup.
 - `main.cpp` — executable entry point.
 - `amalgamate.py` — embeds the modules into the root `engine.cpp`.
 
