@@ -121,9 +121,6 @@ std::atomic<double> EvalInstability{ 0.0 };
 Value PreviousRootEval = 0;
 bool HasPreviousRootEval = false;
 bool QuietSearchOutput = false; // suppress per-move UCI output during native SPSA self-play
-bool OptUseMCTS = true;
-bool OptAdaptiveMCTS = true;
-int OptMCTSSimulations = 256;
 int OptNullMinMaterial = 1300;   // null move is off when the mover has less non-pawn material than this (endgames)
 int LMR[64][64];
 
