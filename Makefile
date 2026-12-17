@@ -1,7 +1,5 @@
 # make                         -> native build, loads EvalFile from the working directory
 # make EMBED=1                  -> embed the StockZero NNUE
-# make EMBED_L=1 USE_LEELA=1    -> embed LEELA_NET (default model.onnx) into the executable
-# make EMBED=1 EMBED_L=1 USE_LEELA=1 -> embed both networks
 # make FATHOM=1                 -> Syzygy support
 # make pgo                      -> full Profile-Guided Optimization build
 
@@ -28,25 +26,6 @@ nnue_blob.cpp: $(NET) embed_nnue$(EXE)
 	./embed_nnue$(EXE) $(NET) nnue_blob.cpp
 nnue_blob.o: nnue_blob.cpp
 	$(CXX) -O1 -std=c++17 -c nnue_blob.cpp -o nnue_blob.o
-endif
-
-ifeq ($(USE_LEELA),1)
-CXXFLAGS += -DUSE_LEELA -fexceptions -frtti $(shell pkg-config --cflags opencv5)
-LEELA_LIBS := $(shell pkg-config --libs opencv5) -lz
-LDFLAGS := -flto $(LEELA_LIBS)
-endif
-
-ifeq ($(EMBED_L),1)
-ifneq ($(USE_LEELA),1)
-$(error EMBED_L=1 requires USE_LEELA=1)
-endif
-LEELA_NET ?= model.onnx
-CXXFLAGS += -DEMBED_LEELA
-OBJ += leela_blob.o
-leela_blob.cpp: $(LEELA_NET) src/embed_leela.py
-	python src/embed_leela.py "$(LEELA_NET)" leela_blob.cpp
-leela_blob.o: leela_blob.cpp
-	$(CXX) -O1 -std=c++17 -c leela_blob.cpp -o leela_blob.o
 endif
 
 ifdef FATHOM
@@ -77,4 +56,4 @@ pgo:
 	rm -f *.gcda
 
 clean:
-	rm -f engine engine.exe *.o *.gcda nnue_blob.cpp leela_blob.cpp embed_nnue embed_nnue.exe
+	rm -f engine engine.exe *.o *.gcda nnue_blob.cpp embed_nnue embed_nnue.exe
