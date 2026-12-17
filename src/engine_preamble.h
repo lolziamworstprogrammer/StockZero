@@ -19,7 +19,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstddef>
-#include <deque>
 #if defined(__AVX2__)
 #include <immintrin.h>
 #endif
