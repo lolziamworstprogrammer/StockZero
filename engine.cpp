@@ -1157,7 +1157,6 @@ struct TTable {
             if (s < repScore) { repScore = s; rep = &c.e[i]; }
         }
         if (same) {
-            const int oldDepth = (int)((old >> 48) & 255);
             if (!m) m = (Move)old;
             // A qsearch or in-check store may not have a fresh static eval.
             // Preserve the existing eval instead of erasing a useful TT value.
@@ -2091,7 +2090,7 @@ void Thread::iterate() {
             }
             while (true) {
                 Value v = search<true>(alpha, beta, rootDepth, 0, false);
-                std::stable_sort(rootMoves.begin() + pvIdx, rootMoves.end(), [](const RootMove& a, const RootMove& b) { return a.score > b.score || (a.score == b.score && (a.prev > b.prev || (a.prev == b.prev && false))); });
+                std::stable_sort(rootMoves.begin() + pvIdx, rootMoves.end(), [](const RootMove& a, const RootMove& b) { return a.score > b.score || (a.score == b.score && a.prev > b.prev); });
                 if (Stop) break;
                 if (v <= alpha) { beta = (alpha + beta) / 2; alpha = std::max(v - delta, -INF); }
                 else if (v >= beta) beta = std::min(v + delta, INF);
