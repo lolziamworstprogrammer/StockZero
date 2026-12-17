@@ -290,7 +290,7 @@ void uci_loop() {
             puts("uciok");
         }
         else if (tok == "isready") puts("readyok");
-        else if (tok == "help") puts("info string StockZero: PVS + NNUE with experimental root MCTS; options UseMCTS and MCTSSimulations. Native tuner: tune <iterations> <paired-games-per-iteration> <depth>");
+        else if (tok == "help") puts("info string StockZero: PVS + NNUE with Alpha-Beta/PVS only; MCTS is removed in this branch. Native tuner: tune <iterations> <paired-games-per-iteration> <depth>");
         else if (tok == "ucinewgame") { wait_search(); TT.clear(); for (auto& t : Threads) t->clear_history(); }
         else if (tok == "setoption") {
             std::string w, name, val;
@@ -335,9 +335,6 @@ void uci_loop() {
                 }
             }
 #endif
-            else if (name == "UseMCTS") OptUseMCTS = val == "true";
-            else if (name == "AdaptiveMCTS") OptAdaptiveMCTS = val == "true";
-            else if (name == "MCTSSimulations") OptMCTSSimulations = std::clamp(I(), 0, 100000);
             else if (name == "experimentalthings") OptExperimentalThings = val == "true";
             else if (name == "Clear Hash") TT.clear();
         }
@@ -420,9 +417,7 @@ void uci_loop() {
             wait_search();
 
             // A bench run should measure alpha-beta itself, not root MCTS startup.
-            const bool oldMCTS = OptUseMCTS;
             const bool oldQuiet = QuietSearchOutput;
-            OptUseMCTS = false;
             QuietSearchOutput = true;
 
             int positionIndex = 0;
@@ -449,11 +444,10 @@ void uci_loop() {
                     (long long)(positionNodes * 1000 / positionMs));
             }
 
-            OptUseMCTS = oldMCTS;
             QuietSearchOutput = oldQuiet;
 
             const i64 elapsed = std::max<i64>(1, now_ms() - t0);
-            printf("\n===========================\nAlpha-beta depth : %d\nMCTS             : disabled for benchmark\nTotal time (ms)  : %lld\nNodes searched   : %llu\nNodes/second     : %lld\n",
+            printf("\n===========================\nAlpha-beta depth : %d\nSearch            : Alpha-Beta/PVS only\nTotal time (ms)  : %lld\nNodes searched   : %llu\nNodes/second     : %lld\n",
                 d, (long long)elapsed, (unsigned long long)total,
                 (long long)(total * 1000 / elapsed));
         }
