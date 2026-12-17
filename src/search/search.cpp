@@ -2,6 +2,25 @@
 // Compiled into the single engine translation unit by ../amalgamate.py.
 // ----------------------------------------------------------------------------
 struct RootMove { Move move; Value score = -INF, prev = -INF; int selDepth = 0; std::vector<Move> pv; };
+
+// Retained for source compatibility with the dormant MCTS implementation.
+// The AB-only search path never probes, clears, or populates this table.
+struct MCTSHintEntry { U64 key = 0; Move move = 0; };
+static constexpr size_t MCTS_HINT_COUNT = 1u << 18;
+static MCTSHintEntry MCTSHintTable[MCTS_HINT_COUNT];
+static Move mcts_hint_probe(U64 key) {
+    if (!key) return 0;
+    const MCTSHintEntry& e = MCTSHintTable[key & (MCTS_HINT_COUNT - 1)];
+    return e.key == key ? e.move : 0;
+}
+static void mcts_hint_store(U64 key, Move move) {
+    if (!key || !move) return;
+    MCTSHintEntry& e = MCTSHintTable[key & (MCTS_HINT_COUNT - 1)];
+    e.key = key; e.move = move;
+}
+static void mcts_hint_clear() {
+    std::memset(MCTSHintTable, 0, sizeof(MCTSHintTable));
+}
 // Estimate root difficulty for time allocation; this is not an evaluation.
 struct RootComplexityFeatures {
     double branching = 0.0;
@@ -299,7 +318,7 @@ struct MovePicker {
     enum { TT, CAP_INIT, GOOD_CAP, K1, K2, CM, Q_INIT, QUIET, BAD_CAP, EV_INIT, EVASION, QC_INIT, QCAP, DONE };
     Thread& th; Position& pos; int ply, stage, cur = 0, end = 0, nbad = 0, curBad = 0;
     bool qs, inCheck;
-    Move tt = 0, cm = 0, ml[256], bad[256], given[3] = { 0, 0, 0 };   // killer1, killer2, counter actually returned
+    Move tt = 0, cm = 0, ml[256], bad[256], given[4] = { 0, 0, 0, 0 };   // killer1, killer2, counter actually returned
     int sc[256];
     bool useCont1 = false;
     bool useCont2 = false;
