@@ -275,10 +275,8 @@ void uci_loop() {
                 "option name ProbCutMargin type spin default 190 min 50 max 400\n"
                 "option name FutilityBase type spin default 140 min 50 max 300\n"
                 "option name AllowExperimentalNet type check default true\n"
-                "option name UseMCTS type check default true\n"
-                "option name AdaptiveMCTS type check default true\n"
-                "option name MCTSSimulations type spin default 256 min 0 max 100000\n"
-                "option name experimentalthings type check default false\n"
+
+
                 "option name Clear Hash type button\n", OptEvalFile.c_str());
 #ifdef USE_LEELA
 #ifdef EMBED_LEELA
@@ -335,7 +333,6 @@ void uci_loop() {
                 }
             }
 #endif
-            else if (name == "experimentalthings") OptExperimentalThings = val == "true";
             else if (name == "Clear Hash") TT.clear();
         }
         else if (tok == "position") {
