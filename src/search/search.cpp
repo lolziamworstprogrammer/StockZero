@@ -1,7 +1,7 @@
 // PVS/alpha-beta search, move ordering, histories, threads, and root search.
 // Compiled into the single engine translation unit by ../amalgamate.py.
 // ----------------------------------------------------------------------------
-struct RootMove { Move move; Value score = -INF, prev = -INF; int selDepth = 0; std::vector<Move> pv; };
+struct RootMove { Move move; Value score = -INF, prev = -INF; int selDepth = 0; int mctsVisits = 0; std::vector<Move> pv; };
 
 // Retained for source compatibility with the dormant MCTS implementation.
 // The AB-only search path never probes, clears, or populates this table.
