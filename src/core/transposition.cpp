@@ -61,11 +61,11 @@ struct TTable {
         }
         return false;
     }
-    void store(Cl& c, U64 key, Value v, Value ev, int depth, int bound, bool pv, Move m, int ply, bool mctsStore = false) {
+    void store(Cl& c, U64 key, Value v, Value ev, int depth, int bound, bool pv, Move m, int ply) {
         E* rep = nullptr; int repScore = 1 << 30; U64 old = 0; bool same = false;
         for (int i = 0; i < 4; i++) {
             U64 d = c.e[i].d.load(std::memory_order_relaxed), k = c.e[i].k.load(std::memory_order_relaxed);
-            if (!d && !k) { rep = &c.e[i]; if (mctsStore) repScore = -1; break; }
+            if (!d && !k) { rep = &c.e[i]; break; }
             if ((k ^ d) == key) { rep = &c.e[i]; same = true; old = d; break; }
             int age = ((int)(gen & 31) - (int)(d >> 59) + 32) & 31;
             const int depth = (int)((d >> 48) & 255);
@@ -76,10 +76,8 @@ struct TTable {
                 + ((flags & 4) ? 2 : 0);
             if (s < repScore) { repScore = s; rep = &c.e[i]; }
         }
-        if (mctsStore && !same && repScore != -1) return;
         if (same) {
             const int oldDepth = (int)((old >> 48) & 255);
-            if (mctsStore && oldDepth > 0) return;
             if (!m) m = (Move)old;
             // A qsearch or in-check store may not have a fresh static eval.
             // Preserve the existing eval instead of erasing a useful TT value.
@@ -113,7 +111,6 @@ i64 StartTime, OptimumTime, MaximumTime;
 bool UseTime = false;
 int OptHash = 64, OptThreads = 1, OptMultiPV = 1, OptOverhead = 30, OptSyzProbeDepth = 1;
 bool OptPonder = true;
-bool OptExperimentalThings = false; // enables the experimental search bundle
 bool OptAdaptiveTime = true;
 bool OptDebug = false; // UCI Debug: print searchstats and qsearchstats
 double SearchComplexity = 0.5; // root-position estimate in [0, 1]
