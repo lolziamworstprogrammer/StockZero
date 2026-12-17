@@ -1,169 +1,8 @@
 // PVS/alpha-beta search, move ordering, histories, threads, and root search.
 // Compiled into the single engine translation unit by ../amalgamate.py.
 // ----------------------------------------------------------------------------
-struct RootMove { Move move; Value score = -INF, prev = -INF; int selDepth = 0; int mctsVisits = 0; std::vector<Move> pv; };
+struct RootMove { Move move; Value score = -INF, prev = -INF; int selDepth = 0; std::vector<Move> pv; };
 
-// Retained for source compatibility with the dormant MCTS implementation.
-// The AB-only search path never probes, clears, or populates this table.
-struct MCTSHintEntry { U64 key = 0; Move move = 0; };
-static constexpr size_t MCTS_HINT_COUNT = 1u << 18;
-static MCTSHintEntry MCTSHintTable[MCTS_HINT_COUNT];
-static Move mcts_hint_probe(U64 key) {
-    if (!key) return 0;
-    const MCTSHintEntry& e = MCTSHintTable[key & (MCTS_HINT_COUNT - 1)];
-    return e.key == key ? e.move : 0;
-}
-static void mcts_hint_store(U64 key, Move move) {
-    if (!key || !move) return;
-    MCTSHintEntry& e = MCTSHintTable[key & (MCTS_HINT_COUNT - 1)];
-    e.key = key; e.move = move;
-}
-static void mcts_hint_clear() {
-    std::memset(MCTSHintTable, 0, sizeof(MCTSHintTable));
-}
-// Estimate root difficulty for time allocation; this is not an evaluation.
-struct RootComplexityFeatures {
-    double branching = 0.0;
-    double forcing = 0.0;
-    double looseMaterial = 0.0;
-    double kingPressure = 0.0;
-    double middlegame = 0.0;
-    double endgame = 0.0;
-    double pawnRace = 0.0;
-    double quietOptions = 0.0;
-    double tacticalRisk = 0.0;
-};
-
-static double king_zone_pressure(const Position& pos, int side) {
-    const int ksq = pos.king(side);
-    const int enemy = side ^ 1;
-    U64 zone = KingAtt[ksq] | bb(ksq);
-    double pressure = 0.0;
-    while (zone) {
-        const int sq = pop_lsb(zone);
-        const int attackers = popcount(pos.attackers_to(sq, pos.occ()) & pos.byColor[enemy]);
-        pressure += std::min(2, attackers);
-    }
-    return std::clamp(pressure / 12.0, 0.0, 1.0);
-}
-
-static double endgame_pawn_race_signal(const Position& pos) {
-    const int totalNpm = pos.npm(WHITE) + pos.npm(BLACK);
-    const double endgame = std::clamp((8000.0 - totalNpm) / 6000.0, 0.0, 1.0);
-    if (endgame <= 0.0) return 0.0;
-
-    double best = 0.0;
-    for (int c = 0; c < 2; ++c) {
-        U64 pawns = pos.pieces(c, PAWN);
-        while (pawns) {
-            const int sq = pop_lsb(pawns);
-            const int file = sq & 7, rank = sq >> 3;
-            const int advance = c == WHITE ? rank : 7 - rank;
-            bool enemyPawnAhead = false;
-            U64 enemyPawns = pos.pieces(c ^ 1, PAWN);
-            while (enemyPawns) {
-                const int esq = pop_lsb(enemyPawns);
-                const int erank = esq >> 3;
-                if (std::abs((esq & 7) - file) <= 1 &&
-                    (c == WHITE ? erank > rank : erank < rank)) {
-                    enemyPawnAhead = true;
-                    break;
-                }
-            }
-            if (!enemyPawnAhead)
-                best = std::max(best, (advance + 1) / 7.0);
-        }
-    }
-    return endgame * best;
-}
-
-static RootComplexityFeatures measure_root_complexity(
-    const Position& pos, const std::vector<RootMove>& moves) {
-    RootComplexityFeatures f;
-    const int n = (int)moves.size();
-    if (!n) return f;
-
-    int captures = 0, checks = 0, promotions = 0, quiet = 0;
-    for (const RootMove& rm : moves) {
-        const bool capture = pos.is_capture(rm.move);
-        const bool check = pos.gives_check(rm.move);
-        captures += capture;
-        checks += check;
-        promotions += mtype(rm.move) == PROMO;
-        quiet += !capture && !check && mtype(rm.move) != PROMO;
-    }
-
-    // Branching is only a weak signal: a normal opening has many legal moves,
-    // but that alone does not make the position strategically complex.
-    f.branching = std::clamp((double)(n - 8) / 24.0, 0.0, 1.0);
-    f.forcing = std::clamp((captures + 1.5 * checks + 2.0 * promotions) / std::max(1.0, (double)n), 0.0, 1.0);
-    f.quietOptions = (double)quiet / n;
-
-    // Count attacked valuable pieces, with extra weight for pieces that are undefended.
-    double attacked = 0.0, hanging = 0.0;
-    for (int side = 0; side < 2; ++side) {
-        for (int pt = KNIGHT; pt <= QUEEN; ++pt) {
-            U64 pieces = pos.pieces(side, pt);
-            while (pieces) {
-                const int sq = pop_lsb(pieces);
-                const bool enemyAttack = pos.attacked_by(sq, side ^ 1);
-                if (!enemyAttack) continue;
-                const double weight = pt == QUEEN ? 1.0 : pt == ROOK ? 0.75 : 0.45;
-                attacked += weight;
-                if (!pos.attacked_by(sq, side)) hanging += weight;
-            }
-        }
-    }
-    f.looseMaterial = std::clamp((attacked + 1.8 * hanging) / 7.0, 0.0, 1.0);
-
-    f.kingPressure = std::clamp(
-        0.5 * (king_zone_pressure(pos, WHITE) + king_zone_pressure(pos, BLACK))
-        + (pos.in_check() ? 0.35 : 0.0), 0.0, 1.0);
-
-    // StockZero's piece values give the initial position 16,604 total
-    // non-pawn centipawns. Normalize against that, then use a phase curve
-    // that is low in the full-material opening and in bare endgames, and
-    // peaks when enough material has been exchanged for middlegame play.
-    constexpr double INITIAL_NONPAWN_MATERIAL = 16604.0;
-    const double materialPhase = std::clamp(
-        (double)(pos.npm(WHITE) + pos.npm(BLACK)) / INITIAL_NONPAWN_MATERIAL,
-        0.0, 1.0);
-    f.middlegame = std::clamp(
-        4.0 * materialPhase * (1.0 - materialPhase), 0.0, 1.0);
-    f.endgame = std::clamp((0.42 - materialPhase) / 0.42, 0.0, 1.0);
-    f.pawnRace = endgame_pawn_race_signal(pos);
-
-    // Tactical risk is deliberately independent of the strategic/endgame
-    // signals: a low-material position can still contain a forcing mating attack.
-    f.tacticalRisk = std::clamp(
-        0.40 * f.forcing + 0.32 * f.looseMaterial + 0.28 * f.kingPressure,
-        0.0, 1.0);
-    return f;
-}
-
-// A high score means many plausible quiet continuations and positional tension;
-// forcing tactics and immediate king danger shift work back toward PVS.
-static double estimate_root_complexity(
-    const Position& pos, const std::vector<RootMove>& moves) {
-    const RootComplexityFeatures f = measure_root_complexity(pos, moves);
-
-    // Quiet choices and branching matter only when the material phase says
-    // there is a genuine middlegame. Otherwise the initial position would
-    // look "complex" merely because it has many legal developing moves.
-    const double strategic =
-        0.25 * f.middlegame
-        + 0.12 * f.branching * f.middlegame
-        + 0.12 * f.quietOptions
-        + 0.20 * f.looseMaterial
-        + 0.11 * f.kingPressure
-        + 0.10 * f.endgame
-        + 0.10 * f.pawnRace;
-
-    // Tactical instability shifts work toward PVS rather than root MCTS.
-    const double tacticalAttenuation =
-        std::clamp(1.0 - 0.75 * f.tacticalRisk, 0.0, 1.0);
-    return std::clamp(strategic * tacticalAttenuation, 0.0, 1.0);
-}
 // Update eval instability.
 static double update_eval_instability(Value currentEval) {
     if (!HasPreviousRootEval) {
@@ -181,68 +20,6 @@ static double update_eval_instability(Value currentEval) {
     PreviousRootEval = currentEval;
 
     return EvalInstability;
-}
-// Adaptive root-MCTS allocation.
-// Complexity <= 0.25: PVS only. From 0.25 to 0.90, MCTS allocation
-// ramps smoothly from 0% to 100% of the configured simulation budget.
-// Tactical risk then attenuates the budget; being in check disables MCTS.
-// PVS remains the final search and verifies the selected root move.
-static int choose_mcts_budget(
-    const Position& pos,
-    const RootComplexityFeatures& f,
-    double complexity,
-    int maximum
-) {
-    if (maximum <= 0 || !OptAdaptiveMCTS)
-        return 0;
-
-    if (pos.in_check())
-        return 0;
-
-    constexpr double MCTS_START = 0.25;
-    constexpr double MCTS_FULL = 0.90;
-
-    double x = std::clamp(
-        (complexity - MCTS_START) /
-        (MCTS_FULL - MCTS_START),
-        0.0, 1.0
-    );
-
-    double strategicWeight = x * x * (3.0 - 2.0 * x);
-
-    // Endgames can be strategically difficult despite having few legal moves.
-    // Pawn races add a separate signal, while forcing/tactical positions still
-    // shift computation toward the verifying PVS search.
-    const double endgameWeight = std::clamp(
-        0.12 * f.endgame + 0.28 * f.pawnRace, 0.0, 0.40);
-    // Keep the endgame boost conservative: MCTS supplements PVS rather than
-    // consuming most of the move budget simply because material is low.
-    strategicWeight = std::max(strategicWeight,
-        std::min(0.30, endgameWeight * f.quietOptions));
-
-    // Carry root-evaluation uncertainty into simulation allocation.
-    strategicWeight *= 1.0 + 0.20 * EvalInstability;
-    strategicWeight = std::clamp(strategicWeight, 0.0, 1.0);
-
-    // Tactical override: when the root is exceptionally forcing or dangerous,
-    // do not spend the clock on a speculative MCTS sidecar. PVS/Alpha-Beta
-    // remains the primary search and its tactical extensions/qsearch take over.
-    if (f.tacticalRisk >= 0.72 ||
-        f.kingPressure >= 0.88 ||
-        (f.forcing >= 0.80 && f.looseMaterial >= 0.45))
-        return 0;
-
-    // Gradually reduce MCTS as tactical risk rises. Quiet endgames and pawn
-    // races retain their strategic boost above, but never bypass this gate.
-    double tacticalWeight = std::clamp(
-        1.0 - 0.90 * f.tacticalRisk,
-        0.0, 1.0
-    );
-
-    return std::clamp(
-        (int)std::lround(maximum * strategicWeight * tacticalWeight),
-        0, maximum
-    );
 }
 
 struct Stack { Move cur = 0, excluded = 0, killers[2] = { 0, 0 }; Value eval = NONE; int16_t(*cont)[64] = nullptr; };
@@ -297,7 +74,7 @@ struct Thread {
         }
     }
     template <bool PV> Value search(Value alpha, Value beta, int depth, int ply, bool cutNode);
-    template <bool PV> Value qsearch(Value alpha, Value beta, int ply, bool mctsStore = false);
+    template <bool PV> Value qsearch(Value alpha, Value beta, int ply);
     void iterate();
     void print_info(int depth);
     void update_stats(Move best, int depth, int ply, Move* quiets, int nq, Move* caps, int nc);
@@ -650,7 +427,7 @@ void Thread::update_stats(Move best, int depth, int ply, Move* quiets, int nq, M
     for (int i = 0; i < nc; i++) { Move c = caps[i]; int vic = mtype(c) == EP ? PAWN : ptype(pos.board[mto(c)]); upd(capHist[pos.board[mfrom(c)]][mto(c)][vic], -bonus); }
 }
 
-template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply, bool mctsStore) {
+template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply) {
     const Value alphaOriginal = alpha;
     if (OptDebug) ++qsNodes;
     pvl[ply] = ply;
@@ -686,7 +463,7 @@ template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply, bool 
         if (hit && tt.score != NONE && !(tt.bound == B_NONE) && ((tt.score > ev && (tt.bound & B_LOWER)) || (tt.score < ev && (tt.bound & B_UPPER)))) best = tt.score;
         if (best >= beta) {
             if (!has_legal_move(pos)) return 0;
-            if (!hit) TT.store(tte, key, best, ev, 0, B_LOWER, false, 0, ply, mctsStore);
+            if (!hit) TT.store(tte, key, best, ev, 0, B_LOWER, false, 0, ply);
             return best;
         }
         if (best > alpha) alpha = best;
@@ -709,7 +486,7 @@ template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply, bool 
         if (OptDebug) ++qsMovesSearched;
         PREFETCH(&TT.at(pos.key_after(m)));
         pos.do_move(m);
-        Value v = -qsearch<PV>(-beta, -alpha, ply + 1, mctsStore);
+        Value v = -qsearch<PV>(-beta, -alpha, ply + 1);
         pos.undo_move();
         if (Stop.load(std::memory_order_relaxed)) return 0;
         if (v > best) {
@@ -728,7 +505,7 @@ template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply, bool 
     // ordinary static evaluation.
     if (!inCheck && !moves && !has_legal_move(pos))
         return 0;
-    TT.store(tte, key, best, NONE, 0, best >= beta ? B_LOWER : best <= alphaOriginal ? B_UPPER : B_EXACT, false, bestMove, ply, mctsStore);
+    TT.store(tte, key, best, NONE, 0, best >= beta ? B_LOWER : best <= alphaOriginal ? B_UPPER : B_EXACT, false, bestMove, ply);
     return best;
 }
 
@@ -1090,7 +867,7 @@ void Thread::iterate() {
                 else break;
                 delta += delta / 3 + 5;
             }
-            std::stable_sort(rootMoves.begin(), rootMoves.begin() + pvIdx + 1, [](const RootMove& a, const RootMove& b) { return a.score > b.score || (a.score == b.score && (a.prev > b.prev || (a.prev == b.prev && a.mctsVisits > b.mctsVisits))); });
+            std::stable_sort(rootMoves.begin(), rootMoves.begin() + pvIdx + 1, [](const RootMove& a, const RootMove& b) { return a.score > b.score || (a.score == b.score && a.prev > b.prev); });
             if (id == 0 && (Stop || pvIdx + 1 == multiPV)) print_info(rootDepth);
         }
         if (!Stop) completedDepth = rootDepth;
@@ -1116,9 +893,4 @@ void Thread::iterate() {
     flush_nodes();
 }
 
-// ----------------------------------------------------------------------------
-// StockZero experimental root PUCT.
-// Uses NNUE evaluations as leaf values and normalized heuristic move priors.
-// PUCT guides tree selection; PVS remains the final authority and verifies root moves.
-// This is heuristic-prior PUCT, NOT an AlphaZero learned policy/value network.
 // ----------------------------------------------------------------------------
