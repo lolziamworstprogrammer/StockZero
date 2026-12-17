@@ -278,17 +278,10 @@ void uci_loop() {
 
 
                 "option name Clear Hash type button\n", OptEvalFile.c_str());
-#ifdef USE_LEELA
-#ifdef EMBED_LEELA
-            printf("option name UseLeela type check default false\noption name LeelaFile type string default <embedded>\n");
-#else
-            printf("option name UseLeela type check default false\noption name LeelaFile type string default model.onnx\n");
-#endif
-#endif
             puts("uciok");
         }
         else if (tok == "isready") puts("readyok");
-        else if (tok == "help") puts("info string StockZero: PVS + NNUE with Alpha-Beta/PVS only; MCTS is removed in this branch. Native tuner: tune <iterations> <paired-games-per-iteration> <depth>");
+        else if (tok == "help") puts("info string StockZero: Alpha-Beta/PVS search with NNUE evaluation. Native tuner: tune <iterations> <paired-games-per-iteration> <depth>");
         else if (tok == "ucinewgame") { wait_search(); TT.clear(); for (auto& t : Threads) t->clear_history(); }
         else if (tok == "setoption") {
             std::string w, name, val;
@@ -315,24 +308,6 @@ void uci_loop() {
             else if (name == "SyzygyPath") { OptSyzPath = val; init_syzygy(); }
             else if (name == "EvalFile") { OptEvalFile = val; load_nnue(); }
             else if (name == "AllowExperimentalNet") { OptAllowV16 = val == "true"; load_nnue(); }
-#ifdef USE_LEELA
-            else if (name == "LeelaFile") {
-                LeelaDNN::OptLeelaFile = val;
-                if (LeelaDNN::OptUseLeela) {
-                    if (LeelaDNN::load(LeelaDNN::OptLeelaFile))
-                        printf("info string Leela ONNX loaded: %s\\n", LeelaDNN::OptLeelaFile.c_str());
-                    else printf("info string Leela load failed: %s\\n", LeelaDNN::lastError.c_str());
-                }
-            }
-            else if (name == "UseLeela") {
-                LeelaDNN::OptUseLeela = val == "true";
-                if (LeelaDNN::OptUseLeela) {
-                    if (LeelaDNN::load(LeelaDNN::OptLeelaFile))
-                        printf("info string Leela ONNX loaded: %s\\n", LeelaDNN::OptLeelaFile.c_str());
-                    else printf("info string Leela load failed: %s\\n", LeelaDNN::lastError.c_str());
-                }
-            }
-#endif
             else if (name == "Clear Hash") TT.clear();
         }
         else if (tok == "position") {
@@ -389,23 +364,6 @@ void uci_loop() {
         }
         else if (tok == "eval") printf("info string eval (side to move) = %d cp\n", RootPos.evaluate() * 100 / PAWN_CP);
 
-#ifdef USE_LEELA
-        else if (tok == "leelatest") {
-            std::vector<float> policy;
-            float value = 0.0f;
-            if (LeelaDNN::evaluate_position(RootPos, policy, value))
-                printf("info string Leela position inference PASS policy=%zu WDL-value=%+.4f\\n",
-                    policy.size(), value);
-            else {
-                std::vector<int> policyShape, wdlShape;
-                std::vector<float> wdl;
-                if (LeelaDNN::smoke_test(policyShape, wdlShape, wdl))
-                    printf("info string Leela model smoke-test PASS policy=%d WDL=%g,%g,%g (set UseLeela true to test a chess position)\\n",
-                        policyShape.empty() ? 0 : policyShape.back(), wdl[0], wdl[1], wdl[2]);
-                else printf("info string Leela inference FAIL: %s\\n", LeelaDNN::lastError.c_str());
-            }
-        }
-#endif
         else if (tok == "perft") { int d = 1; is >> d; i64 t0 = now_ms(); U64 n = perft(RootPos, d); i64 el = std::max<i64>(1, now_ms() - t0); printf("nodes %llu time %lld nps %lld\n", (unsigned long long)n, (long long)el, (long long)(n * 1000 / el)); }
         else if (tok == "bench") {
             int d = 8; is >> d;
@@ -413,7 +371,7 @@ void uci_loop() {
             i64 t0 = now_ms();
             wait_search();
 
-            // A bench run should measure alpha-beta itself, not root MCTS startup.
+            // A bench run should measure alpha-beta itself, directly.
             const bool oldQuiet = QuietSearchOutput;
             QuietSearchOutput = true;
 
