@@ -420,7 +420,6 @@ void setup_time(int us) {
 
 void start_search() {
     Stop = false; TT.gen++; TBHits = 0;
-    mcts_hint_clear();
     int us = RootPos.side;
     std::vector<RootMove> rms;
     {
@@ -452,53 +451,11 @@ void start_search() {
 #endif
     setup_time(us);
 
-    const RootComplexityFeatures rootFeatures =
-        measure_root_complexity(RootPos, rms);
-
-    SearchComplexity = estimate_root_complexity(RootPos, rms);
-
-    int mctsBudget = choose_mcts_budget(
-        RootPos, rootFeatures, SearchComplexity, OptMCTSSimulations
-    );
-#ifdef USE_LEELA
-    // A single CPU Leela inference is relatively expensive; avoid starting the
-    // sidecar when the remaining move budget cannot cover useful tree work.
-    if (LeelaDNN::enabled() && UseTime && OptimumTime < 320)
-        mctsBudget = 0;
-#endif
-
-    // Clock-aware mode selection. Pure PVS/Alpha-Beta is the panic mode;
-    // PUCT is only a small strategic sidecar when the clock can afford it.
-    // When enabled, Leela policy/WDL supplies MCTS priors and leaf values.
-    const char* adaptiveMode = "AB";
-    if (OptUseMCTS && mctsBudget > 0) {
-        if (UseTime && OptAdaptiveTime) {
-            const bool clockPanic = LIM.timeGiven && LIM.time[us] <= 3000;
-            const bool tooLittleMoveTime = OptimumTime < 80;
-            if (clockPanic || tooLittleMoveTime) {
-                mctsBudget = 0;
-            } else {
-                // Preserve most of the move for the main Alpha-Beta search.
-                const double timeScale = std::clamp(
-                    (double)(OptimumTime - 80) / 320.0, 0.0, 1.0
-                );
-                mctsBudget = (int)std::lround(mctsBudget * timeScale);
-            }
-        }
-        if (mctsBudget > 0) adaptiveMode = "PUCT+AB";
-    }
-
-    if (OptDebug && UseTime) {
-        printf("info string adaptive mode %s optimum_ms %lld max_ms %lld clock_ms %lld complexity %.3f\n",
-            adaptiveMode, (long long)OptimumTime, (long long)MaximumTime,
-            (long long)(LIM.timeGiven ? LIM.time[us] : 0), SearchComplexity);
-    }
-    if (OptUseMCTS && mctsBudget > 0) {
-        if (!QuietSearchOutput)
-            printf("info string StockZero adaptive PUCT: mode %s complexity %.2f, simulations %d/%d\n",
-                adaptiveMode, SearchComplexity, mctsBudget, OptMCTSSimulations);
-        run_root_mcts(RootPos, rms, mctsBudget, UseTime);
-    }
+    // AB-only test branch: root PUCT/MCTS is deliberately not invoked.
+    if (OptDebug && UseTime)
+        printf("info string adaptive mode AB-only optimum_ms %lld max_ms %lld clock_ms %lld\n",
+            (long long)OptimumTime, (long long)MaximumTime,
+            (long long)(LIM.timeGiven ? LIM.time[us] : 0));
     while ((int)Threads.size() < OptThreads) Threads.emplace_back(new Thread((int)Threads.size()));
     while ((int)Threads.size() > OptThreads) Threads.pop_back();
     for (auto& t : Threads) { t->pos.copy_from(RootPos); t->rootMoves = rms; t->nodes = 0; t->localNodes = 0; t->completedDepth = 0; }
