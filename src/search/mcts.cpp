@@ -137,11 +137,55 @@ static void mcts_expand(
 
             // Never silently discard a legal move if a policy index is invalid.
             if (!moves.empty() && moves.size() == legalMoves.size()) {
+                // Convert Leela logits to probabilities before applying search hints.
                 double total = 0.0;
                 for (auto& entry : moves) {
                     entry.second = std::exp(std::clamp(entry.second - maxLogit, -40.0f, 0.0f));
                     total += entry.second;
                 }
+                if (total > 0.0)
+                    for (auto& entry : moves) entry.second = (float)(entry.second / total);
+
+                // One-way AB -> MCTS guidance: read the verified TT move, never write
+                // MCTS values or moves into the shared alpha-beta table.
+                TTData cached{};
+                const bool ttHit = TT.probe(TT.at(pos.key()), pos.key(), 0, cached);
+                if (ttHit && cached.move) {
+                    for (auto& entry : moves) {
+                        if (entry.first == cached.move && entry.second < 0.20f)
+                            entry.second = 0.20f;
+                    }
+                }
+
+                // Seed Leela's root policy with a tiny shallow PVS ranking.
+                // The policy remains the base distribution; PVS only nudges the
+                // best few candidates and is bounded by the MCTS startup deadline.
+                if (root && moves.size() > 1) {
+                    std::vector<size_t> order(moves.size());
+                    std::iota(order.begin(), order.end(), 0);
+                    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                        return moves[a].second > moves[b].second;
+                    });
+                    const size_t count = std::min<size_t>(4, order.size());
+                    std::vector<std::pair<size_t, float>> boosts;
+                    for (size_t j = 0; j < count; ++j) {
+                        if (Stop.load(std::memory_order_relaxed) ||
+                            (deadline && now_ms() >= deadline)) break;
+                        const size_t idx = order[j];
+                        const float score = mcts_pvs_prior(worker, pos, moves[idx].first, 3);
+                        boosts.emplace_back(idx, score);
+                    }
+                    if (!boosts.empty()) {
+                        float best = -1.0e30f;
+                        for (const auto& b : boosts) best = std::max(best, b.second);
+                        for (const auto& b : boosts) {
+                            const float factor = std::exp(std::clamp((b.second - best) / 500.0f, -1.0f, 0.0f));
+                            moves[b.first].second *= 0.85f + 0.30f * factor;
+                        }
+                    }
+                }
+                total = 0.0;
+                for (const auto& entry : moves) total += entry.second;
                 if (total > 0.0)
                     for (auto& entry : moves) entry.second = (float)(entry.second / total);
                 node.unexpanded = std::move(moves);
@@ -167,7 +211,7 @@ static void mcts_expand(
         }
         std::stable_sort(candidateOrder.begin(), candidateOrder.end(),
             [&](size_t a, size_t b) { return scores[a] > scores[b]; });
-        const size_t candidateCount = std::min<size_t>(rootMoves.size(), 3);
+        const size_t candidateCount = std::min<size_t>(rootMoves.size(), 4);
         size_t pvsScored = 0;
         for (size_t j = 0; j < candidateCount; ++j) {
             if (Stop.load(std::memory_order_relaxed) || (deadline && now_ms() >= deadline))
@@ -215,8 +259,8 @@ static double mcts_leaf_value(
     int ply,
     int depth
 ) {
-    // Prefer Leela WDL; if unavailable, reuse exact TT results or run QSearch.
-    (void)depth;
+    // Leela remains the primary evaluator. NNUE quiescence verifies tactical
+    // leaves and can correct a materially divergent network value.
 
     if (pos.is_draw(ply))
         return 0.0;
@@ -225,8 +269,22 @@ static double mcts_leaf_value(
     {
         std::vector<float> policy;
         float wdlValue = 0.0f;
-        if (LeelaDNN::evaluate_position(pos, policy, wdlValue))
-            return pos.side == rootSide ? wdlValue : -wdlValue;
+        if (LeelaDNN::evaluate_position(pos, policy, wdlValue)) {
+            const double leelaRoot = pos.side == rootSide ? wdlValue : -wdlValue;
+            worker.pos.copy_from(pos);
+            const Value tactical = worker.qsearch<true>(-INF, INF, ply, true);
+            if (Stop.load(std::memory_order_relaxed)) return leelaRoot;
+            const double nnueCp = (double)tactical * 100.0 / PAWN_CP *
+                (pos.side == rootSide ? 1.0 : -1.0);
+            const double leelaCp = std::atanh(std::clamp(leelaRoot, -0.98, 0.98)) * 650.0;
+            if (std::abs(nnueCp - leelaCp) > 150.0) {
+                // Use a bounded blend rather than allowing one noisy qsearch
+                // result to completely erase Leela's positional evaluation.
+                const double verified = std::tanh(nnueCp / 650.0);
+                return 0.35 * leelaRoot + 0.65 * verified;
+            }
+            return leelaRoot;
+        }
     }
 #endif
 
@@ -281,7 +339,7 @@ static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMo
 
             const double sign = node->side == rootSide ? 1.0 : -1.0;
             const double parentMean = node->visits ? node->valueSum / node->visits : 0.0;
-            const double cpuct = 1.35 + 0.55 * std::log1p((double)node->visits / 19652.0);
+            const double cpuctBase = 1.35 + 0.55 * std::log1p((double)node->visits / 19652.0);
             const double rootN = std::sqrt((double)node->visits + 1.0);
             MCTSNode* best = nullptr;
             double bestScore = -1e100;
@@ -301,8 +359,13 @@ static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMo
                 const double varianceBonus = OptExperimentalThings && child->visits > 1
                     ? 0.18 * std::sqrt(variance * std::log((double)node->visits + 1.0)
                         / (double)child->visits) : 0.0;
+                // Slightly temper exploration for quiet continuations; checks
+                // and captures retain full PUCT exploration pressure.
+                const bool forcing = sim.is_capture(child->move) || sim.gives_check(child->move);
+                const double cpuct = forcing ? cpuctBase : cpuctBase * 0.96;
+                const double tacticalBonus = forcing && child->visits == 0 ? 0.025 : 0.0;
                 const double u = cpuct * child->prior * rootN / (1.0 + child->visits);
-                const double score = sign * qRoot + u + varianceBonus;
+                const double score = sign * qRoot + u + varianceBonus + tacticalBonus;
                 if (score > bestScore) { bestScore = score; best = child; }
             }
             if (!best) break;
