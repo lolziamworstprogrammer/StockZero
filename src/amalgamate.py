@@ -19,7 +19,6 @@ MODULES = [
     "src/position/position_movegen.cpp",
     "src/core/transposition.cpp",
     "src/search/search.cpp",
-    "src/search/search_driver.cpp",
     "src/uci/uci.cpp",
 ]
 
