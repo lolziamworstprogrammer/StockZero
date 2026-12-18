@@ -897,7 +897,7 @@ void Thread::iterate() {
 
 // ============================================================================
 // Root search driver (Alpha-Beta/PVS only).
-// Kept in the search module so removing MCTS cannot remove the AB entry point.
+// Kept in the search module alongside the Alpha-Beta worker implementation.
 // ============================================================================
 Position RootPos(8192);
 std::thread SearchThread;
