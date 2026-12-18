@@ -2303,7 +2303,8 @@ double play_tune_game(const TuneParams& plus, const TuneParams& minus,
         if (RootPos.is_draw(ply) || tune_insufficient_material()) return 0.5;
 
         Move legal[256];
-        int count = RootPos.gen(legal, GEN_ALL), legalCount = 0;
+        int count = RootPos.gen(legal, GEN_ALL);
+        int legalCount = 0;
         for (int i = 0; i < count; ++i)
             if (RootPos.legal(legal[i])) legal[legalCount++] = legal[i];
         if (!legalCount) {
