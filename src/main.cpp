@@ -1,3 +1,4 @@
+#ifndef STOCKZERO_ANDROID_JNI
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
     detect_hardware_defaults();
@@ -17,3 +18,5 @@ int main(int argc, char** argv) {
     uci_loop();
     return 0;
 }
+
+#endif // STOCKZERO_ANDROID_JNI
