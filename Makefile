@@ -4,6 +4,7 @@
 # make EMBED=1 EMBED_L=1 USE_LEELA=1 -> embed both networks
 # make FATHOM=1                 -> Syzygy support
 # make pgo                      -> full Profile-Guided Optimization build
+# make android                  -> build a native Android/Termux executable (run inside Termux)
 
 CXX      ?= g++
 CC       ?= gcc
@@ -56,7 +57,7 @@ endif
 
 all: engine
 
-.PHONY: FORCE
+.PHONY: FORCE android
 FORCE:
 
 engine.cpp: FORCE
@@ -67,6 +68,13 @@ fathom_tbprobe.o: fathom/tbprobe.c
 
 engine: $(SRC) $(OBJ)
 	$(CXX) $(CXXFLAGS) $(SRC) $(OBJ) -o $@$(EXE) $(LDFLAGS)
+
+# This target is intended to be run inside Termux on the Android device.
+# Termux's clang toolchain already targets the device's Android ABI.
+# It produces a Termux executable, not an APK or an Android JNI library.
+android:
+	$(MAKE) clean
+	$(MAKE) engine CXX=clang++ CC=clang ARCH=-march=armv8-a LDFLAGS=-flto
 
 pgo:
 	$(MAKE) clean
