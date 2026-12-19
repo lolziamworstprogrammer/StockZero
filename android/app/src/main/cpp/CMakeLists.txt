@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.22.1)
+project(stockzero)
+add_library(stockzero SHARED jni_bridge.cpp)
+find_library(log-lib log)
+target_compile_options(stockzero PRIVATE -O3 -DNDEBUG -fno-exceptions -fno-rtti)
+target_link_libraries(stockzero ${log-lib})
