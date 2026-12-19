@@ -14,7 +14,7 @@ import chess
 class StockZeroUCI:
     def __init__(self, executable=None):
         self.executable = executable or os.environ.get(
-            "STOCKZERO_ENGINE", "/data/data/com.stockzero.kivy/files/stockzero"
+            "STOCKZERO_ENGINE", "/data/data/com.stockzero.app/files/stockzero"
         )
         self._lock = threading.Lock()
 
