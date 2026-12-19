@@ -7,6 +7,8 @@ on:
       - android-app
     paths:
       - "android/**"
+      - "src/**"
+      - "engine.cpp"
       - ".github/workflows/android.yml"
 
 permissions:
@@ -16,17 +18,9 @@ jobs:
   build:
     name: Build StockZero APK
     runs-on: ubuntu-latest
-
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
-
-      - name: Check Android project exists
-        run: |
-          if [ ! -f android/gradlew ] && [ ! -f android/gradle/wrapper/gradle-wrapper.properties ] && [ ! -f settings.gradle ] && [ ! -f settings.gradle.kts ]; then
-            echo "::error::Android app project has not been added yet. This workflow cannot produce an APK until the Android Gradle project and JNI integration are committed."
-            exit 1
-          fi
 
       - name: Set up JDK
         uses: actions/setup-java@v4
@@ -34,26 +28,28 @@ jobs:
           distribution: temurin
           java-version: "21"
 
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Build debug APK
+      - name: Install Android build components
         run: |
-          if [ -f android/gradlew ]; then
-            cd android
-            chmod +x gradlew
-            ./gradlew assembleDebug
-          else
-            chmod +x gradlew
-            ./gradlew assembleDebug
-          fi
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
+
+      - name: Generate StockZero engine source
+        run: python3 src/amalgamate.py
+
+      - name: Build debug APK
+        run: gradle -p android assembleDebug
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: StockZero-debug-APK
-          path: |
-            android/app/build/outputs/apk/debug/*.apk
-            app/build/outputs/apk/debug/*.apk
+          path: android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 14
