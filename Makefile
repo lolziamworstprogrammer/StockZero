@@ -3,8 +3,9 @@
 # make EMBED_L=1 USE_LEELA=1    -> embed LEELA_NET (default model.onnx) into the executable
 # make EMBED=1 EMBED_L=1 USE_LEELA=1 -> embed both networks
 # make FATHOM=1                 -> Syzygy support
-# make pgo                      -> full Profile-Guided Optimization build
+# make pgo                      -> full Profile-Guided Optimization build (GCC)
 # make android                  -> build a native Android/Termux executable (run inside Termux)
+# make android-pgo              -> instrument, benchmark, and rebuild with Clang PGO (run inside Termux)
 
 CXX      ?= g++
 CC       ?= gcc
@@ -57,7 +58,7 @@ endif
 
 all: engine
 
-.PHONY: FORCE android
+.PHONY: FORCE android android-pgo
 FORCE:
 
 engine.cpp: FORCE
@@ -69,12 +70,26 @@ fathom_tbprobe.o: fathom/tbprobe.c
 engine: $(SRC) $(OBJ)
 	$(CXX) $(CXXFLAGS) $(SRC) $(OBJ) -o $@$(EXE) $(LDFLAGS)
 
-# This target is intended to be run inside Termux on the Android device.
-# Termux's clang toolchain already targets the device's Android ABI.
-# It produces a Termux executable, not an APK or an Android JNI library.
+# Build a normal executable for Termux on the Android device.
 android:
 	$(MAKE) clean
 	$(MAKE) engine CXX=clang++ CC=clang ARCH=-march=armv8-a LDFLAGS=-flto
+
+# Clang instrumentation PGO for Termux. The bench run generates raw profiles;
+# llvm-profdata merges them before the optimized second build.
+# This creates a Termux executable, not an APK or Android JNI library.
+ANDROID_PGO_FLAGS = -O3 -std=c++17 -pthread -DNDEBUG -fno-exceptions -fno-rtti -flto -march=armv8-a
+
+android-pgo:
+	@command -v llvm-profdata >/dev/null 2>&1 || { echo "llvm-profdata not found. Install/repair the Termux clang package first."; exit 1; }
+	$(MAKE) clean
+	rm -f stockzero-*.profraw stockzero.profdata
+	$(MAKE) engine CXX=clang++ CC=clang ARCH=-march=armv8-a CXXFLAGS="$(ANDROID_PGO_FLAGS) -fprofile-instr-generate" LDFLAGS="-flto -fprofile-instr-generate"
+	LLVM_PROFILE_FILE="stockzero-%p.profraw" ./engine bench 13
+	llvm-profdata merge -output=stockzero.profdata stockzero-*.profraw
+	rm -f engine
+	$(MAKE) engine CXX=clang++ CC=clang ARCH=-march=armv8-a CXXFLAGS="$(ANDROID_PGO_FLAGS) -fprofile-instr-use=stockzero.profdata" LDFLAGS="-flto"
+	rm -f stockzero-*.profraw
 
 pgo:
 	$(MAKE) clean
@@ -85,4 +100,4 @@ pgo:
 	rm -f *.gcda
 
 clean:
-	rm -f engine engine.exe *.o *.gcda nnue_blob.cpp leela_blob.cpp embed_nnue embed_nnue.exe
+	rm -f engine engine.exe *.o *.gcda nnue_blob.cpp leela_blob.cpp embed_nnue embed_nnue.exe stockzero-*.profraw stockzero.profdata
