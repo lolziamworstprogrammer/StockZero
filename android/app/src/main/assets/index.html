@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="theme-color" content="#171a20">
+<title>StockZero</title>
+<style>
+:root { color-scheme: dark; --bg:#171a20; --panel:#222731; --text:#f3f4f6; --muted:#aeb6c2; --accent:#d6ad55; }
+* { box-sizing:border-box; }
+body { margin:0; min-height:100vh; padding:18px 14px 28px; background:var(--bg); color:var(--text); font-family:system-ui,Arial,sans-serif; display:flex; flex-direction:column; align-items:center; }
+header { width:min(100%,460px); text-align:center; }
+h1 { margin:8px 0 2px; font-size:25px; letter-spacing:5px; }
+#status { min-height:24px; margin:8px 0 16px; color:var(--muted); font-size:14px; }
+main { width:min(100%,460px); }
+#board { width:100%; aspect-ratio:1; display:grid; grid-template-columns:repeat(8,1fr); overflow:hidden; border-radius:8px; box-shadow:0 8px 28px #0006; touch-action:manipulation; }
+.square { position:relative; display:grid; place-items:center; min-width:0; border:0; padding:0; font-size:clamp(25px,9vw,48px); line-height:1; user-select:none; -webkit-tap-highlight-color:transparent; }
+.light { background:#eeeed2; color:#202020; }
+.dark { background:#769656; color:#202020; }
+.square.selected { background:#f6d65a; }
+.square.last { box-shadow:inset 0 0 0 4px #d6ad55aa; }
+.square.target::after { content:""; position:absolute; width:23%; aspect-ratio:1; border-radius:50%; background:#20202055; }
+.square.capture::after { width:82%; background:transparent; border:5px solid #20202055; }
+.piece { position:relative; z-index:1; text-shadow:0 1px 2px #0005; }
+.controls { display:flex; gap:9px; margin-top:15px; }
+select, input, button { min-height:44px; border:1px solid #414956; border-radius:9px; background:var(--panel); color:var(--text); padding:9px 12px; font:inherit; }
+select { flex:1; min-width:0; }
+input { width:76px; }
+button { cursor:pointer; }
+#newGame { width:100%; margin-top:10px; background:#303846; font-weight:600; }
+button:disabled, select:disabled, input:disabled { opacity:.55; }
+#thinking { color:var(--accent); }
+footer { width:min(100%,460px); margin-top:14px; color:var(--muted); font-size:12px; text-align:center; }
+</style>
+</head>
+<body>
+<header>
+  <h1>STOCKZERO</h1>
+  <div id="status">Starting engine…</div>
+</header>
+<main>
+  <div id="board" aria-label="Chessboard"></div>
+  <div class="controls">
+    <select id="difficulty" aria-label="Difficulty">
+      <option value="easy">Easy · depth 1</option>
+      <option value="normal" selected>Normal · depth 3</option>
+      <option value="hard">Hard · dynamic</option>
+      <option value="custom">Custom depth</option>
+    </select>
+    <input id="customDepth" type="number" min="1" max="30" value="8" aria-label="Custom depth" hidden>
+  </div>
+  <button id="newGame">New game</button>
+</main>
+<footer>White to move · Tap a piece, then its destination.</footer>
+<script>
+"use strict";
+const glyph = { P:"♙",N:"♘",B:"♗",R:"♖",Q:"♕",K:"♔",p:"♟",n:"♞",b:"♝",r:"♜",q:"♛",k:"♚" };
+let state = { board:"", side:"w", check:false, terminal:false, result:"", legal:[] };
+let selected = -1, busy = true, lastMove = "";
+const boardEl = document.getElementById("board");
+const statusEl = document.getElementById("status");
+const difficultyEl = document.getElementById("difficulty");
+const customDepthEl = document.getElementById("customDepth");
+difficultyEl.addEventListener("change", () => customDepthEl.hidden = difficultyEl.value !== "custom");
+function squareName(index) {
+  return String.fromCharCode(97 + index % 8) + String(8 - Math.floor(index / 8));
+}
+function parseState(raw) {
+  const p = String(raw || "").split("|");
+  if (p.length < 6 || p[0].length !== 64) return false;
+  state = { board:p[0], side:p[1], check:p[2] === "1", terminal:p[3] === "1", result:p[4], legal:p[5] ? p[5].split(",") : [] };
+  return true;
+}
+function render(message) {
+  boardEl.replaceChildren();
+  if (state.board.length !== 64) return;
+  const targets = selected < 0 ? [] : state.legal.filter(m => m.slice(0,2) === squareName(selected)).map(m => m.slice(2,4));
+  for (let i=0;i<64;i++) {
+    const row=Math.floor(i/8), col=i%8, piece=state.board[i];
+    const b=document.createElement("button");
+    b.type="button";
+    b.className="square "+(((row+col)%2===0)?"light":"dark");
+    if (i===selected) b.classList.add("selected");
+    if (lastMove && (squareName(i)===lastMove.slice(0,2)||squareName(i)===lastMove.slice(2,4))) b.classList.add("last");
+    if (targets.includes(squareName(i))) b.classList.add("target");
+    if (piece!==".") {
+      const span=document.createElement("span");
+      span.className="piece";
+      span.textContent=glyph[piece] || "";
+      b.appendChild(span);
+    }
+    b.setAttribute("aria-label", squareName(i)+(piece!=="."?" "+piece:""));
+    b.addEventListener("click",()=>tapSquare(i));
+    boardEl.appendChild(b);
+  }
+  if (state.terminal) {
+    statusEl.textContent = state.result==="mate" ? (state.side==="w"?"Checkmate · StockZero wins":"Checkmate · You win") : state.result==="stalemate" ? "Draw · stalemate" : "Draw";
+  } else {
+    statusEl.textContent = message || (state.check ? "Check!" : state.side==="w" ? "Your move" : "StockZero to move");
+  }
+  document.getElementById("newGame").disabled = busy;
+  difficultyEl.disabled = busy;
+  customDepthEl.disabled = busy;
+}
+function tapSquare(i) {
+  if (busy || state.terminal || state.side!=="w") return;
+  const piece=state.board[i];
+  if (selected<0) {
+    if (piece>="A" && piece<="Z") { selected=i; render("Choose a destination"); }
+    return;
+  }
+  if (i===selected) { selected=-1; render(); return; }
+  if (piece>="A" && piece<="Z") { selected=i; render("Choose a destination"); return; }
+  const from=squareName(selected), to=squareName(i);
+  const choices=state.legal.filter(m=>m.slice(0,2)===from && m.slice(2,4)===to);
+  if (!choices.length) { selected=-1; render("Illegal move"); return; }
+  const move=choices.find(m=>m.length===5 && m.endsWith("q")) || choices[0];
+  selected=-1;
+  if (!window.StockZero || !StockZero.playMove(move)) { refresh("Move rejected"); return; }
+  lastMove=move;
+  refresh("StockZero is thinking…");
+  busy=true; render("StockZero is thinking…");
+  let depth=0, time=12000;
+  if (difficultyEl.value==="easy") { depth=1; time=8000; }
+  else if (difficultyEl.value==="normal") { depth=3; time=8000; }
+  else if (difficultyEl.value==="custom") { depth=Math.max(1,Math.min(30,parseInt(customDepthEl.value,10)||8)); time=8000; }
+  StockZero.engineMove(depth,time);
+}
+function refresh(message) {
+  if (!window.StockZero) return;
+  if (!parseState(StockZero.getState())) { statusEl.textContent="Could not read engine position"; return; }
+  render(message);
+}
+function onEngineReady(ok) {
+  busy=false;
+  if (ok) refresh("StockZero ready · Your move");
+  else statusEl.textContent="Engine or NNUE failed to initialize";
+}
+function onEngineMove(move) {
+  busy=false;
+  if (move) lastMove=move;
+  refresh(move ? "StockZero played "+move : "Game over");
+}
+function onEngineError(message) {
+  busy=false; refresh("Engine error: "+message);
+}
+document.getElementById("newGame").addEventListener("click",()=>{
+  if (busy || !window.StockZero) return;
+  busy=true; selected=-1; lastMove="";
+  StockZero.newGame();
+  refresh("New game · Your move");
+});
+</script>
+</body>
+</html>
