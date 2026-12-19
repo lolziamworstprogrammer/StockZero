@@ -1,6 +1,6 @@
 [app]
 title = StockZero
-package.name = stockzero
+package.name = app
 package.domain = com.stockzero
 source.dir = .
 source.include_exts = py,kv,png,jpg,atlas,txt,nnue
