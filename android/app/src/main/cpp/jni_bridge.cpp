@@ -1,5 +1,5 @@
 #define STOCKZERO_ANDROID_JNI
-#include "../../../../../engine.cpp"
+#include "../../../../engine.cpp"
 #include <jni.h>
 #include <mutex>
 static std::mutex engineMutex;
