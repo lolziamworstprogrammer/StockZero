@@ -156,15 +156,16 @@ public class MainActivity extends Activity {
         if (!NativeEngine.nativePlayMove(playerMove)) { busy = false; refreshBoard("Illegal move."); return; }
         refreshBoard("StockZero is thinking...");
         busy = true;
+        int level = difficulty.getSelectedItemPosition();
+        int depth = level == 0 ? 1 : level == 1 ? 3 : 0;
+        int time = level == 2 ? 12000 : 8000;
+        if (level == 3) {
+            try { depth = Math.max(1, Math.min(30, Integer.parseInt(customDepth.getText().toString()))); }
+            catch (Exception ignored) { depth = customDepthValue; }
+        }
+        final int searchDepth = depth, searchTime = time;
         worker.execute(() -> {
-            int level = difficulty.getSelectedItemPosition();
-            int depth = level == 0 ? 1 : level == 1 ? 3 : 0;
-            int time = level == 2 ? 12000 : 8000;
-            if (level == 3) {
-                try { depth = Math.max(1, Math.min(30, Integer.parseInt(customDepth.getText().toString()))); }
-                catch (Exception ignored) { depth = customDepthValue; }
-            }
-            String reply = NativeEngine.nativeEngineMove(depth, time);
+            String reply = NativeEngine.nativeEngineMove(searchDepth, searchTime);
             final String result = reply;
             runOnUiThread(() -> {
                 busy = false;
