@@ -2856,7 +2856,6 @@ void setup_time(int us) {
 
 void start_search() {
     Stop = false; TT.gen++; TBHits = 0;
-    mcts_hint_clear();
     int us = RootPos.side;
     std::vector<RootMove> rms;
     {
@@ -2888,14 +2887,24 @@ void start_search() {
 #endif
     setup_time(us);
 
-    const RootComplexityFeatures rootFeatures =
-        measure_root_complexity(RootPos, rms);
+    // Bullet/low-clock fast path: avoid the expensive root-complexity scan
+    // when the clock policy will disable PUCT anyway.
+    const bool clockPanic =
+        UseTime && OptAdaptiveTime &&
+        ((LIM.timeGiven && LIM.time[us] <= 3000) || OptimumTime < 80);
 
-    SearchComplexity = estimate_root_complexity(RootPos, rms);
-
-    int mctsBudget = choose_mcts_budget(
-        RootPos, rootFeatures, SearchComplexity, OptMCTSSimulations
-    );
+    int mctsBudget = 0;
+    if (OptUseMCTS && !clockPanic) {
+        const RootComplexityFeatures rootFeatures =
+            measure_root_complexity(RootPos, rms);
+        SearchComplexity = estimate_root_complexity(RootPos, rms);
+        mctsBudget = choose_mcts_budget(
+            RootPos, rootFeatures, SearchComplexity, OptMCTSSimulations
+        );
+    } else {
+        // Neutral value for adaptive time management when complexity is skipped.
+        SearchComplexity = 0.5;
+    }
 #ifdef USE_LEELA
     // A single CPU Leela inference is relatively expensive; avoid starting the
     // sidecar when the remaining move budget cannot cover useful tree work.
@@ -2909,17 +2918,11 @@ void start_search() {
     const char* adaptiveMode = "AB";
     if (OptUseMCTS && mctsBudget > 0) {
         if (UseTime && OptAdaptiveTime) {
-            const bool clockPanic = LIM.timeGiven && LIM.time[us] <= 3000;
-            const bool tooLittleMoveTime = OptimumTime < 80;
-            if (clockPanic || tooLittleMoveTime) {
-                mctsBudget = 0;
-            } else {
-                // Preserve most of the move for the main Alpha-Beta search.
-                const double timeScale = std::clamp(
-                    (double)(OptimumTime - 80) / 320.0, 0.0, 1.0
-                );
-                mctsBudget = (int)std::lround(mctsBudget * timeScale);
-            }
+            // Preserve most of the move for the main Alpha-Beta search.
+            const double timeScale = std::clamp(
+                (double)(OptimumTime - 80) / 320.0, 0.0, 1.0
+            );
+            mctsBudget = (int)std::lround(mctsBudget * timeScale);
         }
         if (mctsBudget > 0) adaptiveMode = "PUCT+AB";
     }
@@ -2930,6 +2933,8 @@ void start_search() {
             (long long)(LIM.timeGiven ? LIM.time[us] : 0), SearchComplexity);
     }
     if (OptUseMCTS && mctsBudget > 0) {
+        // Only clear the hint table when PUCT will actually run.
+        mcts_hint_clear();
         if (!QuietSearchOutput)
             printf("info string StockZero adaptive PUCT: mode %s complexity %.2f, simulations %d/%d\n",
                 adaptiveMode, SearchComplexity, mctsBudget, OptMCTSSimulations);
