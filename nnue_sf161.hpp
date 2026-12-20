@@ -75,24 +75,87 @@ struct HalfKANet {
 
     struct Debug { int32_t fc0[FC0_PHYS], fc1[L3], fc2, skip, psqt, positional; };
 
-    int evaluate(const Position& p, Debug* dbg = nullptr) {
-        alignas(32) int16_t acc[2][L1];
-        int32_t psqt_acc[2][PSQT_B];
-        for (int persp = 0; persp < 2; persp++) {
-            memcpy(acc[persp], bias.data(), sizeof(int16_t) * L1);
-            for (int b = 0; b < PSQT_B; b++) psqt_acc[persp][b] = 0;
-            int ksq = lsb(p.pieces(persp, KING));
-            int orient = NNUE16::OrientTBL[ksq] ^ (56 * persp);
-            U64 o = p.occ();
-            while (o) {
-                int s = pop_lsb(o), pc = p.board[s], t = pc & 7, c = pc >> 3;
-                int psi = t == KING ? 640 : (t - 1) * 128 + (c == persp ? 0 : 64);
-                int idx = (s ^ orient) + psi + NNUE16::KingBucket[ksq ^ (56 * persp)];
-                const int16_t* w = &psqW[(size_t)idx * L1];
-                for (int j = 0; j < L1; j++) acc[persp][j] += w[j];
-                for (int b = 0; b < PSQT_B; b++) psqt_acc[persp][b] += psqPsqt[(size_t)idx * PSQT_B + b];
+    static inline int feature_index(const Position& p, int persp, int sq, int pc) {
+        int ksq = lsb(p.pieces(persp, KING));
+        int orient = NNUE16::OrientTBL[ksq] ^ (56 * persp);
+        int t = pc & 7, c = pc >> 3;
+        int psi = t == KING ? 640 : (t - 1) * 128 + (c == persp ? 0 : 64);
+        return (sq ^ orient) + psi + NNUE16::KingBucket[ksq ^ (56 * persp)];
+    }
+
+    void refresh_perspective(const Position& p, int persp, int16_t* acc, int32_t* psqt) const {
+        memcpy(acc, bias.data(), sizeof(int16_t) * L1);
+        for (int b = 0; b < PSQT_B; b++) psqt[b] = 0;
+        U64 pieces = p.occ();
+        while (pieces) {
+            int sq = pop_lsb(pieces);
+            int idx = feature_index(p, persp, sq, p.board[sq]);
+            const int16_t* w = &psqW[(size_t)idx * L1];
+            const int32_t* pw = &psqPsqt[(size_t)idx * PSQT_B];
+#if defined(__AVX2__)
+            for (int j = 0; j < L1; j += 16) {
+                __m256i a = _mm256_loadu_si256((const __m256i*)(acc + j));
+                __m256i b = _mm256_loadu_si256((const __m256i*)(w + j));
+                _mm256_storeu_si256((__m256i*)(acc + j), _mm256_add_epi16(a, b));
             }
+#else
+            for (int j = 0; j < L1; j++) acc[j] += w[j];
+#endif
+            for (int b = 0; b < PSQT_B; b++) psqt[b] += pw[b];
         }
+    }
+
+    void update_perspective(const Position& p, int persp,
+        const int16_t* oldAcc, const int32_t* oldPsqt,
+        int16_t* newAcc, int32_t* newPsqt,
+        const int rem[][2], int nr, const int add[][2], int na) const {
+        memcpy(newAcc, oldAcc, sizeof(int16_t) * L1);
+        memcpy(newPsqt, oldPsqt, sizeof(int32_t) * PSQT_B);
+        auto apply = [&](int pc, int sq, bool subtract) {
+            int idx = feature_index(p, persp, sq, pc);
+            const int16_t* w = &psqW[(size_t)idx * L1];
+            const int32_t* pw = &psqPsqt[(size_t)idx * PSQT_B];
+#if defined(__AVX2__)
+            for (int j = 0; j < L1; j += 16) {
+                __m256i a = _mm256_loadu_si256((const __m256i*)(newAcc + j));
+                __m256i b = _mm256_loadu_si256((const __m256i*)(w + j));
+                _mm256_storeu_si256((__m256i*)(newAcc + j),
+                    subtract ? _mm256_sub_epi16(a, b) : _mm256_add_epi16(a, b));
+            }
+#else
+            for (int j = 0; j < L1; j++)
+                newAcc[j] = (int16_t)(subtract ? (int)newAcc[j] - w[j] : (int)newAcc[j] + w[j]);
+#endif
+            for (int b = 0; b < PSQT_B; b++)
+                newPsqt[b] += subtract ? -pw[b] : pw[b];
+        };
+        for (int i = 0; i < nr; i++) apply(rem[i][0], rem[i][1], true);
+        for (int i = 0; i < na; i++) apply(add[i][0], add[i][1], false);
+    }
+
+    static inline int32_t dot_u8_i8(const uint8_t* x, const int8_t* w, int n) {
+#if defined(__AVX2__)
+        const __m256i ones = _mm256_set1_epi16(1);
+        __m256i sum = _mm256_setzero_si256();
+        for (int i = 0; i < n; i += 32) {
+            __m256i xv = _mm256_loadu_si256((const __m256i*)(x + i));
+            __m256i wv = _mm256_loadu_si256((const __m256i*)(w + i));
+            __m256i pairs = _mm256_maddubs_epi16(xv, wv);
+            sum = _mm256_add_epi32(sum, _mm256_madd_epi16(pairs, ones));
+        }
+        alignas(32) int32_t lanes[8];
+        _mm256_store_si256((__m256i*)lanes, sum);
+        return lanes[0] + lanes[1] + lanes[2] + lanes[3]
+             + lanes[4] + lanes[5] + lanes[6] + lanes[7];
+#else
+        int32_t sum = 0;
+        for (int i = 0; i < n; i++) sum += (int)w[i] * x[i];
+        return sum;
+#endif
+    }
+
+    int evaluate_acc(const Position& p, const int16_t acc[2][2560],
+                     const int32_t psqt_acc[2][PSQT_B], Debug* dbg = nullptr) const {
         int stm = p.side;
         int bucket = (popcount(p.occ()) - 1) / 4;
         int psqt = (psqt_acc[stm][bucket] - psqt_acc[stm ^ 1][bucket]) / 2;
@@ -101,34 +164,58 @@ struct HalfKANet {
         for (int q = 0; q < 2; q++) {
             const int16_t* a = acc[q == 0 ? stm : stm ^ 1];
             for (int j = 0; j < L1 / 2; j++) {
-                int v0 = std::clamp((int)a[j], 0, 127), v1 = std::clamp((int)a[j + L1 / 2], 0, 127);
+                int v0 = std::clamp((int)a[j], 0, 127);
+                int v1 = std::clamp((int)a[j + L1 / 2], 0, 127);
                 x[q * (L1 / 2) + j] = (uint8_t)((v0 * v1) >> 7);
             }
         }
+
         const Stack& S = st[bucket];
         int32_t o0[FC0_PHYS];
-        if (TransposeW0) {
+        if (!TransposeW0) {
+            for (int o = 0; o < FC0_PHYS; o++)
+                o0[o] = S.b0[o] + dot_u8_i8(x, S.w0 + o * L1, L1);
+        } else {
             for (int o = 0; o < FC0_PHYS; o++) o0[o] = S.b0[o];
-            for (int i = 0; i < L1; i++) { const int8_t* w = S.w0 + i * FC0_PHYS; for (int o = 0; o < FC0_PHYS; o++) o0[o] += (int)w[o] * x[i]; }
+            for (int i = 0; i < L1; i++) {
+                const int8_t* w = S.w0 + i * FC0_PHYS;
+                for (int o = 0; o < FC0_PHYS; o++) o0[o] += (int)w[o] * x[i];
+            }
         }
-        else {
-            for (int o = 0; o < FC0_PHYS; o++) { int32_t s = S.b0[o]; const int8_t* w = S.w0 + o * L1; for (int i = 0; i < L1; i++) s += (int)w[i] * x[i]; o0[o] = s; }
-        }
+
         uint8_t cat[W1_IN] = { 0 };
         for (int o = 0; o < FC0; o++) {
-            cat[o] = (uint8_t)std::min<long long>(127, ((long long)o0[o] * o0[o]) >> (2 * 7 + 7));
+            cat[o] = (uint8_t)std::min<long long>(127,
+                ((long long)o0[o] * o0[o]) >> (2 * 7 + 7));
             cat[FC0 + o] = (uint8_t)std::clamp(o0[o] >> 7, 0, 127);
         }
+
         int32_t o1[L3];
-        for (int o = 0; o < L3; o++) { int32_t s = S.b1[o]; const int8_t* w = S.w1 + o * W1_IN; for (int i = 0; i < W1_IN; i++) s += (int)w[i] * cat[i]; o1[o] = s; }
+        for (int o = 0; o < L3; o++)
+            o1[o] = S.b1[o] + dot_u8_i8(cat, S.w1 + o * W1_IN, W1_IN);
+
         uint8_t cr1[L3];
-        for (int o = 0; o < L3; o++) cr1[o] = (uint8_t)std::clamp(o1[o] >> 6, 0, 127);
-        int32_t s2 = S.b2;
-        for (int i = 0; i < L3; i++) s2 += (int)S.w2[i] * cr1[i];
+        for (int o = 0; o < L3; o++)
+            cr1[o] = (uint8_t)std::clamp(o1[o] >> 6, 0, 127);
+
+        int32_t s2 = S.b2 + dot_u8_i8(cr1, S.w2, L3);
         int32_t skip = (int32_t)(((int64_t)o0[FC0] * (600 * 16)) / (127 * (1 << 6)));
         int32_t positional = s2 + skip;
-        if (dbg) { memcpy(dbg->fc0, o0, sizeof o0); memcpy(dbg->fc1, o1, sizeof o1); dbg->fc2 = s2; dbg->skip = skip; dbg->psqt = psqt; dbg->positional = positional; }
+        if (dbg) {
+            memcpy(dbg->fc0, o0, sizeof o0);
+            memcpy(dbg->fc1, o1, sizeof o1);
+            dbg->fc2 = s2; dbg->skip = skip;
+            dbg->psqt = psqt; dbg->positional = positional;
+        }
         return (psqt + positional) / 16;
+    }
+
+    int evaluate(const Position& p, Debug* dbg = nullptr) {
+        alignas(32) int16_t acc[2][L1];
+        int32_t psqt_acc[2][PSQT_B];
+        for (int persp = 0; persp < 2; persp++)
+            refresh_perspective(p, persp, acc[persp], psqt_acc[persp]);
+        return evaluate_acc(p, acc, psqt_acc, dbg);
     }
 };
 
