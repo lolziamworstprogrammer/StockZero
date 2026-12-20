@@ -393,7 +393,15 @@ struct StateInfo {
     int castling, ep, rule50, captured;
     Move move;
     alignas(32) int16_t acc[2][NNUE::H];
+    // SF16.1 HalfKA accumulators are kept per ply so make/undo is O(features changed).
+    alignas(32) int16_t sf161Acc[2][2560];
+    int32_t sf161Psqt[2][8];
+    bool sf161Valid = false;
 };
+void nnue_sf161_refresh(const Position&, StateInfo&);
+void nnue_sf161_update(const Position&, const StateInfo&, StateInfo&,
+    int movedPiece, const int rem[][2], int nr, const int add[][2], int na);
+int nnue_sf161_eval(const Position&, const StateInfo&);
 
 struct Position
 {
@@ -404,7 +412,7 @@ struct Position
     std::vector<StateInfo> st;
 
     explicit Position(size_t cap = 1024) : st(cap) { clear(); }
-    void clear() { memset(board, 0, sizeof board); memset(byType, 0, sizeof byType); memset(byColor, 0, sizeof byColor); side = WHITE; sp = 0; fenPly = 0; memset(&st[0], 0, offsetof(StateInfo, acc)); st[0].ep = -1; }
+    void clear() { memset(board, 0, sizeof board); memset(byType, 0, sizeof byType); memset(byColor, 0, sizeof byColor); side = WHITE; sp = 0; fenPly = 0; memset(&st[0], 0, offsetof(StateInfo, acc)); st[0].ep = -1; st[0].sf161Valid = false; }
     int game_ply() const { return fenPly + sp; }
 
     U64 key() const { return st[sp].key; }
@@ -501,6 +509,7 @@ struct Position
         s.checkers = attackers_to(king(side), occ()) & byColor[side ^ 1];
         compute_blockers(s);
         refresh(s, 0); refresh(s, 1);
+        if (nnue_sf161_is_loaded()) nnue_sf161_refresh(*this, s);
         return true;
     }
 
@@ -518,6 +527,7 @@ struct Position
         StateInfo& n = st[sp + 1];
         n.key = o.key ^ ZSide; n.castling = o.castling; n.rule50 = o.rule50 + 1; n.move = m; n.captured = 0;
         n.attackMapValid = false;
+        n.sf161Valid = false;
         if (o.ep >= 0) n.key ^= ZEp[o.ep & 7];
         n.ep = -1;
         int us = side, them = us ^ 1, f = mfrom(m), t = mto(m), ty = mtype(m), pc = board[f];
@@ -568,6 +578,8 @@ struct Position
                 NNUE::update(n.acc[p], remIdx, nr, addIdx, na);
             }
         }
+        if (nnue_sf161_is_loaded())
+            nnue_sf161_update(*this, o, n, pc, rem, nr, add, na);
     }
     void undo_move() {
         const StateInfo& n = st[sp];
@@ -591,6 +603,9 @@ struct Position
         n.castling = o.castling; n.ep = -1; n.rule50 = o.rule50 + 1; n.captured = 0; n.move = 0; n.checkers = 0; n.blockers[0] = o.blockers[0]; n.blockers[1] = o.blockers[1];
         n.attackMap[0] = o.attackMap[0]; n.attackMap[1] = o.attackMap[1]; n.attackMapValid = o.attackMapValid;
         memcpy(n.acc, o.acc, sizeof n.acc);
+        memcpy(n.sf161Acc, o.sf161Acc, sizeof n.sf161Acc);
+        memcpy(n.sf161Psqt, o.sf161Psqt, sizeof n.sf161Psqt);
+        n.sf161Valid = o.sf161Valid;
         side ^= 1; sp++;
     }
     void undo_null() { sp--; side ^= 1; }
@@ -952,7 +967,7 @@ struct Position
         else if (nnue16_is_loaded())
             v = nnue16_eval(*this);
         else if (nnue_sf161_is_loaded())
-            v = nnue_sf161_eval(*this);
+            v = nnue_sf161_eval(*this, s);
         else
             v = evaluate_handcrafted();
 
@@ -985,7 +1000,42 @@ struct Position
 bool nnue16_is_loaded() { return NNUE16::loaded; }
 int nnue16_eval(const Position& p) { return NNUE16::evaluate(p); }
 bool nnue_sf161_is_loaded() { return NNUE_SF161Big.loaded || NNUE_SF161Small.loaded; }
-int nnue_sf161_eval(const Position& p) { return NNUE_SF161Big.loaded ? NNUE_SF161Big.evaluate(p) : NNUE_SF161Small.evaluate(p); }
+void nnue_sf161_refresh(const Position& p, StateInfo& s) {
+    if (NNUE_SF161Big.loaded) {
+        for (int c = 0; c < 2; c++)
+            NNUE_SF161Big.refresh_perspective(p, c, s.sf161Acc[c], s.sf161Psqt[c]);
+        s.sf161Valid = true;
+    } else if (NNUE_SF161Small.loaded) {
+        for (int c = 0; c < 2; c++)
+            NNUE_SF161Small.refresh_perspective(p, c, s.sf161Acc[c], s.sf161Psqt[c]);
+        s.sf161Valid = true;
+    } else s.sf161Valid = false;
+}
+void nnue_sf161_update(const Position& p, const StateInfo& oldState, StateInfo& newState,
+    int movedPiece, const int rem[][2], int nr, const int add[][2], int na) {
+    if (!oldState.sf161Valid) { nnue_sf161_refresh(p, newState); return; }
+    const bool kingMoved = ptype(movedPiece) == KING;
+    auto update = [&](auto& net) {
+        for (int c = 0; c < 2; c++) {
+            if (kingMoved && pcolor(movedPiece) == c)
+                net.refresh_perspective(p, c, newState.sf161Acc[c], newState.sf161Psqt[c]);
+            else
+                net.update_perspective(p, c, oldState.sf161Acc[c], oldState.sf161Psqt[c],
+                    newState.sf161Acc[c], newState.sf161Psqt[c], rem, nr, add, na);
+        }
+        newState.sf161Valid = true;
+    };
+    if (NNUE_SF161Big.loaded) update(NNUE_SF161Big);
+    else if (NNUE_SF161Small.loaded) update(NNUE_SF161Small);
+    else newState.sf161Valid = false;
+}
+int nnue_sf161_eval(const Position& p, const StateInfo& s) {
+    if (NNUE_SF161Big.loaded)
+        return s.sf161Valid ? NNUE_SF161Big.evaluate_acc(p, s.sf161Acc, s.sf161Psqt) : NNUE_SF161Big.evaluate(p);
+    if (NNUE_SF161Small.loaded)
+        return s.sf161Valid ? NNUE_SF161Small.evaluate_acc(p, s.sf161Acc, s.sf161Psqt) : NNUE_SF161Small.evaluate(p);
+    return 0;
+}
 
 int Position::gen_pawns(Move* ml, int n, bool wantCaps, bool wantQuiets, U64 tgt) const {
     int us = side, them = us ^ 1, up = us == WHITE ? 8 : -8;
@@ -1506,7 +1556,7 @@ struct Thread {
     int pvl[MAX_PLY + 2];
     int nmpMinPly = 0;
 
-    Thread(int i) : id(i), pos(1024) { clear_history(); }
+    Thread(int i) : id(i), pos(512) { clear_history(); }
     void clear_history() { memset(hist, 0, sizeof hist); memset(capHist, 0, sizeof capHist); memset(cont, 0, sizeof cont); memset(counter, 0, sizeof counter); }
 
 
