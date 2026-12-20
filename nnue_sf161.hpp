@@ -154,8 +154,11 @@ struct HalfKANet {
 #endif
     }
 
-    int evaluate_acc(const Position& p, const int16_t acc[2][2560],
-                     const int32_t psqt_acc[2][PSQT_B], Debug* dbg = nullptr) const {
+    int evaluate_acc(const Position& p, const int16_t* accWhite, const int16_t* accBlack,
+                     const int32_t* psqtWhite, const int32_t* psqtBlack,
+                     Debug* dbg = nullptr) const {
+        const int16_t* acc[2] = { accWhite, accBlack };
+        const int32_t* psqt_acc[2] = { psqtWhite, psqtBlack };
         int stm = p.side;
         int bucket = (popcount(p.occ()) - 1) / 4;
         int psqt = (psqt_acc[stm][bucket] - psqt_acc[stm ^ 1][bucket]) / 2;
@@ -215,7 +218,7 @@ struct HalfKANet {
         int32_t psqt_acc[2][PSQT_B];
         for (int persp = 0; persp < 2; persp++)
             refresh_perspective(p, persp, acc[persp], psqt_acc[persp]);
-        return evaluate_acc(p, acc, psqt_acc, dbg);
+        return evaluate_acc(p, acc[WHITE], acc[BLACK], psqt_acc[WHITE], psqt_acc[BLACK], dbg);
     }
 };
 
