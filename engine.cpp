@@ -3407,6 +3407,9 @@ static bool cpu_supports_avx2() {
 
 #ifdef _WIN32
 static void detect_windows_topology(HardwareProfile& hw) {
+    // Replace the generic concurrency estimate with the exact Windows topology.
+    hw.physicalCores = 0;
+    hw.logicalProcessors = 0;
     DWORD bytes = 0;
     GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &bytes);
     if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || bytes == 0)
