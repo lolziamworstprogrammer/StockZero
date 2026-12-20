@@ -38,6 +38,9 @@
 #include <vector>
 #ifdef _WIN32
 #include <windows.h>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 #else
 #include <unistd.h>
 #endif
@@ -3230,6 +3233,7 @@ void uci_loop() {
                 "option name AdaptiveMCTS type check default true\n"
                 "option name MCTSSimulations type spin default 256 min 0 max 100000\n"
                 "option name Clear Hash type button\n", OptEvalFile.c_str());
+            print_hardware_profile();
             puts("uciok");
         }
         else if (tok == "isready") puts("readyok");
@@ -3367,40 +3371,199 @@ void uci_loop() {
     }
 }
 
-static void detect_hardware_defaults() {
-    unsigned int cores = std::thread::hardware_concurrency();
-    if (cores > 0) {
-        // Leave 1-2 cores free for system responsiveness, like Stockfish's default GUI recommendation.
-        int suggested = (int)cores - 2;
-        if (suggested < 1) suggested = 1;
-        OptThreads = std::clamp(suggested, 1, 512);
+struct HardwareProfile {
+    int physicalCores = 0;
+    int logicalProcessors = 0;
+    int pCores = 0;
+    int eCores = 0;
+    int pLogical = 0;
+    int eLogical = 0;
+    uint64_t totalRamMB = 0;
+    uint64_t availableRamMB = 0;
+    bool hybrid = false;
+    bool avx2 = false;
+    bool avx2Compiled = false;
+};
+
+static HardwareProfile DetectedHardware;
+
+static bool cpu_supports_avx2() {
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx2");
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    int regs[4] = {};
+    __cpuid(regs, 1);
+    const bool osxsave = (regs[2] & (1 << 27)) != 0;
+    const bool avx = (regs[2] & (1 << 28)) != 0;
+    if (!osxsave || !avx || (_xgetbv(0) & 0x6) != 0x6)
+        return false;
+    __cpuidex(regs, 7, 0);
+    return (regs[1] & (1 << 5)) != 0;
+#else
+    return false;
+#endif
+}
+
+#ifdef _WIN32
+static void detect_windows_topology(HardwareProfile& hw) {
+    DWORD bytes = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &bytes);
+    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || bytes == 0)
+        return;
+
+    std::vector<unsigned char> buffer(bytes);
+    if (!GetLogicalProcessorInformationEx(
+            RelationProcessorCore,
+            reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data()),
+            &bytes))
+        return;
+
+    std::vector<std::pair<BYTE, std::pair<int, int>>> classes;
+    DWORD offset = 0;
+    while (offset < bytes) {
+        auto* info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(
+            buffer.data() + offset);
+        if (info->Relationship == RelationProcessorCore) {
+            int logical = 0;
+            for (WORD g = 0; g < info->Processor.GroupCount; ++g) {
+                KAFFINITY mask = info->Processor.GroupMask[g].Mask;
+                while (mask) {
+                    logical += (int)(mask & 1);
+                    mask >>= 1;
+                }
+            }
+
+            ++hw.physicalCores;
+            hw.logicalProcessors += logical;
+            auto it = std::find_if(classes.begin(), classes.end(),
+                [&](const auto& item) {
+                    return item.first == info->Processor.EfficiencyClass;
+                });
+            if (it == classes.end())
+                classes.push_back({ info->Processor.EfficiencyClass, { 1, logical } });
+            else {
+                ++it->second.first;
+                it->second.second += logical;
+            }
+        }
+        if (info->Size == 0) break;
+        offset += info->Size;
     }
 
-    uint64_t ram_mb = 0;
+    if (classes.empty())
+        return;
+
+    if (classes.size() == 1) {
+        hw.pCores = hw.physicalCores;
+        hw.pLogical = hw.logicalProcessors;
+        return;
+    }
+
+    // Windows defines lower EfficiencyClass values as higher-performance cores.
+    const BYTE fastestClass = std::min_element(
+        classes.begin(), classes.end(),
+        [](const auto& a, const auto& b) { return a.first < b.first; })->first;
+
+    for (const auto& item : classes) {
+        if (item.first == fastestClass) {
+            hw.pCores += item.second.first;
+            hw.pLogical += item.second.second;
+        } else {
+            hw.eCores += item.second.first;
+            hw.eLogical += item.second.second;
+        }
+    }
+    hw.hybrid = hw.pCores > 0 && hw.eCores > 0;
+}
+#endif
+
+static void detect_hardware_defaults() {
+    HardwareProfile hw;
+    hw.avx2 = cpu_supports_avx2();
+#if defined(__AVX2__)
+    hw.avx2Compiled = true;
+#endif
+
+    unsigned int concurrency = std::thread::hardware_concurrency();
+    hw.logicalProcessors = (int)concurrency;
 #ifdef _WIN32
-    MEMORYSTATUSEX status;
+    detect_windows_topology(hw);
+#endif
+
+    if (hw.logicalProcessors <= 0)
+        hw.logicalProcessors = 1;
+    if (hw.physicalCores <= 0)
+        hw.physicalCores = hw.logicalProcessors;
+
+    // Use nearly all available execution contexts, leaving one logical processor
+    // free on hybrid laptops for Windows/background work. The OS schedules the
+    // worker threads across P- and E-cores; we deliberately do not hard-pin them.
+    int suggestedThreads = hw.logicalProcessors;
+    if (hw.hybrid && hw.eLogical > 0)
+        suggestedThreads = std::max(1, hw.logicalProcessors - 1);
+    else if (hw.logicalProcessors >= 4)
+        suggestedThreads = std::max(1, hw.logicalProcessors - 2);
+    OptThreads = std::clamp(suggestedThreads, 1, 512);
+
+    uint64_t totalRamMB = 0;
+    uint64_t availableRamMB = 0;
+#ifdef _WIN32
+    MEMORYSTATUSEX status{};
     status.dwLength = sizeof(status);
     if (GlobalMemoryStatusEx(&status)) {
-        ram_mb = status.ullTotalPhys / (1024 * 1024);
+        totalRamMB = status.ullTotalPhys / (1024 * 1024);
+        availableRamMB = status.ullAvailPhys / (1024 * 1024);
     }
 #elif defined(_SC_PHYS_PAGES) && defined(_SC_PAGESIZE)
     long pages = sysconf(_SC_PHYS_PAGES);
-    long page_size = sysconf(_SC_PAGESIZE);
-    if (pages > 0 && page_size > 0) {
-        ram_mb = (uint64_t)pages * page_size / (1024 * 1024);
+    long pageSize = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && pageSize > 0) {
+        totalRamMB = (uint64_t)pages * (uint64_t)pageSize / (1024 * 1024);
+        availableRamMB = totalRamMB;
+#ifdef _SC_AVPHYS_PAGES
+        long availablePages = sysconf(_SC_AVPHYS_PAGES);
+        if (availablePages > 0)
+            availableRamMB = (uint64_t)availablePages * (uint64_t)pageSize / (1024 * 1024);
+#endif
     }
 #endif
 
-    if (ram_mb > 0) {
-        // Recommend ~25% of total system RAM for TT, bounded between 16MB and 16384MB, power of two rounded down.
-        uint64_t target_mb = ram_mb / 4;
-        if (target_mb < 16) target_mb = 16;
-        if (target_mb > 16384) target_mb = 16384;
-        // Find highest power of two <= target_mb
-        int pow2_mb = 16;
-        while (pow2_mb * 2 <= (int)target_mb) pow2_mb *= 2;
-        OptHash = pow2_mb;
+    hw.totalRamMB = totalRamMB;
+    hw.availableRamMB = availableRamMB;
+
+    if (totalRamMB > 0) {
+        // Keep the TT conservative: at most 1/8 of installed RAM and 1/3 of
+        // currently available RAM, capped at 4 GiB. Round down to a power of 2.
+        uint64_t targetMB = totalRamMB / 8;
+        if (availableRamMB > 0)
+            targetMB = std::min(targetMB, availableRamMB / 3);
+        targetMB = std::clamp<uint64_t>(targetMB, 16, 4096);
+        int hashMB = 16;
+        while ((uint64_t)hashMB * 2 <= targetMB)
+            hashMB *= 2;
+        OptHash = hashMB;
     }
+
+    DetectedHardware = hw;
+}
+
+static void print_hardware_profile() {
+    const HardwareProfile& hw = DetectedHardware;
+    printf("info string Hardware: %d physical cores, %d logical processors",
+        hw.physicalCores, hw.logicalProcessors);
+    if (hw.hybrid)
+        printf(" (%d P-cores/%d threads, %d E-cores/%d threads)",
+            hw.pCores, hw.pLogical, hw.eCores, hw.eLogical);
+    printf("; AVX2 %s, AVX2 kernel %s; auto Threads=%d Hash=%d MB",
+        hw.avx2 ? "supported" : "not supported",
+        hw.avx2Compiled ? "compiled in" : "not compiled in",
+        OptThreads, OptHash);
+    if (hw.totalRamMB)
+        printf("; RAM=%llu MB, available=%llu MB",
+            (unsigned long long)hw.totalRamMB,
+            (unsigned long long)hw.availableRamMB);
+    putchar('\n');
 }
 // ===== END src/uci/uci.cpp =====
 
