@@ -1031,9 +1031,9 @@ void nnue_sf161_update(const Position& p, const StateInfo& oldState, StateInfo& 
 }
 int nnue_sf161_eval(const Position& p, const StateInfo& s) {
     if (NNUE_SF161Big.loaded)
-        return s.sf161Valid ? NNUE_SF161Big.evaluate_acc(p, s.sf161Acc, s.sf161Psqt) : NNUE_SF161Big.evaluate(p);
+        return s.sf161Valid ? NNUE_SF161Big.evaluate_acc(p, s.sf161Acc[WHITE], s.sf161Acc[BLACK], s.sf161Psqt[WHITE], s.sf161Psqt[BLACK]) : NNUE_SF161Big.evaluate(p);
     if (NNUE_SF161Small.loaded)
-        return s.sf161Valid ? NNUE_SF161Small.evaluate_acc(p, s.sf161Acc, s.sf161Psqt) : NNUE_SF161Small.evaluate(p);
+        return s.sf161Valid ? NNUE_SF161Small.evaluate_acc(p, s.sf161Acc[WHITE], s.sf161Acc[BLACK], s.sf161Psqt[WHITE], s.sf161Psqt[BLACK]) : NNUE_SF161Small.evaluate(p);
     return 0;
 }
 
