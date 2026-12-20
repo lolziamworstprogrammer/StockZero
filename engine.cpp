@@ -400,10 +400,12 @@ struct Position
     int board[64];
     U64 byType[7], byColor[2];
     int side, sp;
+    int fenPly = 0; // Absolute game ply encoded by the FEN fullmove number and side to move.
     std::vector<StateInfo> st;
 
     explicit Position(size_t cap = 1024) : st(cap) { clear(); }
-    void clear() { memset(board, 0, sizeof board); memset(byType, 0, sizeof byType); memset(byColor, 0, sizeof byColor); side = WHITE; sp = 0; memset(&st[0], 0, offsetof(StateInfo, acc)); st[0].ep = -1; }
+    void clear() { memset(board, 0, sizeof board); memset(byType, 0, sizeof byType); memset(byColor, 0, sizeof byColor); side = WHITE; sp = 0; fenPly = 0; memset(&st[0], 0, offsetof(StateInfo, acc)); st[0].ep = -1; }
+    int game_ply() const { return fenPly + sp; }
 
     U64 key() const { return st[sp].key; }
     int castling() const { return st[sp].castling; }
@@ -484,6 +486,7 @@ struct Position
         }
         if (!pieces(WHITE, KING) || !pieces(BLACK, KING)) return false;
         side = sd == "b" ? BLACK : WHITE;
+        fenPly = (std::max(1, fm) - 1) * 2 + (side == BLACK ? 1 : 0);
         StateInfo& s = st[0];
         s.castling = 0;
         for (char c : ca) { if (c == 'K') s.castling |= 1; else if (c == 'Q') s.castling |= 2; else if (c == 'k') s.castling |= 4; else if (c == 'q') s.castling |= 8; }
@@ -504,6 +507,7 @@ struct Position
     void copy_from(const Position& o) {
         memcpy(board, o.board, sizeof board); memcpy(byType, o.byType, sizeof byType); memcpy(byColor, o.byColor, sizeof byColor);
         side = o.side;
+        fenPly = o.fenPly;
         int k = std::min(o.sp, o.st[o.sp].rule50 + 1);
         for (int i = 0; i <= k; i++) st[i] = o.st[o.sp - k + i];
         sp = k;
@@ -2286,6 +2290,14 @@ void Thread::iterate() {
         HasPreviousRootEval = false;
     }
     int maxDepth = LIM.depth ? std::min(LIM.depth, MAX_PLY - 2) : MAX_PLY - 2;
+
+    // During the first 10 full moves, cap iterative deepening at depth 13.
+    // The normal clock/stop logic can still end the search earlier.
+    constexpr int OPENING_PHASE_PLIES = 20;
+    constexpr int OPENING_DEPTH = 13;
+    if (RootPos.game_ply() < OPENING_PHASE_PLIES)
+        maxDepth = std::min(maxDepth, OPENING_DEPTH);
+
     int multiPV = (int)std::min<size_t>(OptMultiPV, rootMoves.size());
     int stability = 0; Move lastBest = 0;
     for (rootDepth = 1; rootDepth <= maxDepth && !Stop; rootDepth++) {
