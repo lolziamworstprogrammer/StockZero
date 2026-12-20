@@ -1841,7 +1841,7 @@ void Thread::print_info(int depth) {
         ttHits ? 100.0 * (double)ttCutoffs / (double)ttHits : 0.0);
     printf("info string qsearchstats depth %d nodes %llu share %.2f%% evals %llu tt_probes %llu tt_hits %llu tt_cutoffs %llu delta_prunes %llu see_prunes %llu illegal %llu searched %llu check_evasions %llu\n",
         depth, (unsigned long long)qNodes,
-        (n + qNodes) ? 100.0 * (double)qNodes / (double)(n + qNodes) : 0.0,
+        (searchNodes + qNodes) ? 100.0 * (double)qNodes / (double)(searchNodes + qNodes) : 0.0,
         (unsigned long long)qEvals, (unsigned long long)qTTProbes,
         (unsigned long long)qTTHits, (unsigned long long)qTTCutoffs,
         (unsigned long long)qDelta, (unsigned long long)qSEE,
