@@ -3494,8 +3494,10 @@ static void detect_hardware_defaults() {
     detect_windows_topology(hw);
 #endif
 
+    // Keep the portable hardware_concurrency() estimate if Windows topology
+    // enumeration is unavailable (for example, in a restricted environment).
     if (hw.logicalProcessors <= 0)
-        hw.logicalProcessors = 1;
+        hw.logicalProcessors = std::max(1, (int)concurrency);
     if (hw.physicalCores <= 0)
         hw.physicalCores = hw.logicalProcessors;
 
