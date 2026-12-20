@@ -1017,7 +1017,9 @@ void nnue_sf161_update(const Position& p, const StateInfo& oldState, StateInfo& 
     const bool kingMoved = ptype(movedPiece) == KING;
     auto update = [&](auto& net) {
         for (int c = 0; c < 2; c++) {
-            if (kingMoved && pcolor(movedPiece) == c)
+            // Both kings are explicit HalfKA features in both perspectives.
+            // A move by either king therefore invalidates both accumulators.
+            if (kingMoved)
                 net.refresh_perspective(p, c, newState.sf161Acc[c], newState.sf161Psqt[c]);
             else
                 net.update_perspective(p, c, oldState.sf161Acc[c], oldState.sf161Psqt[c],
