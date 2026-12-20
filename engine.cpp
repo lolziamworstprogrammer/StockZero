@@ -411,7 +411,7 @@ struct Position
     int fenPly = 0; // Absolute game ply encoded by the FEN fullmove number and side to move.
     std::vector<StateInfo> st;
 
-    explicit Position(size_t cap = 1024) : st(cap) { clear(); }
+    explicit Position(size_t cap = 512) : st(cap) { clear(); }
     void clear() { memset(board, 0, sizeof board); memset(byType, 0, sizeof byType); memset(byColor, 0, sizeof byColor); side = WHITE; sp = 0; fenPly = 0; memset(&st[0], 0, offsetof(StateInfo, acc)); st[0].ep = -1; st[0].sf161Valid = false; }
     int game_ply() const { return fenPly + sp; }
 
@@ -523,6 +523,7 @@ struct Position
     }
 
     void do_move(Move m) {
+        if ((size_t)(sp + 1) >= st.size()) st.resize(std::max<size_t>(st.size() * 2, (size_t)sp + 2));
         const StateInfo& o = st[sp];
         StateInfo& n = st[sp + 1];
         n.key = o.key ^ ZSide; n.castling = o.castling; n.rule50 = o.rule50 + 1; n.move = m; n.captured = 0;
@@ -2907,7 +2908,7 @@ static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMo
 // ----------------------------------------------------------------------------
 //  Search driver / UCI
 // ----------------------------------------------------------------------------
-Position RootPos(8192);
+Position RootPos(512);
 std::thread SearchThread;
 
 void setup_time(int us) {
@@ -3238,6 +3239,12 @@ std::string try_load_path(const std::string& path, std::istream* mem = nullptr, 
     return "";
 }
 
+void invalidate_sf161_accumulators() {
+    for (auto& state : RootPos.st) state.sf161Valid = false;
+    for (auto& thread : Threads)
+        for (auto& state : thread->pos.st) state.sf161Valid = false;
+}
+
 void load_nnue() {
     std::string used = OptEvalFile, kind;
     if (OptEvalFile != "<embedded>" && !OptEvalFile.empty()) {          // 1) an external file, if one is named and exists
@@ -3267,6 +3274,7 @@ void load_nnue() {
             "AllowExperimentalNet to false to refuse these nets and fall back to material eval instead.");
     }
     else printf("info string ERROR: could not load NNUE file '%s' (using material eval)\n", OptEvalFile.c_str());
+    invalidate_sf161_accumulators();
     fflush(stdout);
 }
 
