@@ -2894,13 +2894,15 @@ void start_search() {
         ((LIM.timeGiven && LIM.time[us] <= 3000) || OptimumTime < 80);
 
     int mctsBudget = 0;
-    if (OptUseMCTS && !clockPanic) {
+    if (!clockPanic) {
         const RootComplexityFeatures rootFeatures =
             measure_root_complexity(RootPos, rms);
         SearchComplexity = estimate_root_complexity(RootPos, rms);
-        mctsBudget = choose_mcts_budget(
-            RootPos, rootFeatures, SearchComplexity, OptMCTSSimulations
-        );
+        if (OptUseMCTS) {
+            mctsBudget = choose_mcts_budget(
+                RootPos, rootFeatures, SearchComplexity, OptMCTSSimulations
+            );
+        }
     } else {
         // Neutral value for adaptive time management when complexity is skipped.
         SearchComplexity = 0.5;
