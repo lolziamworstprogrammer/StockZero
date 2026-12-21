@@ -1088,7 +1088,7 @@ void Thread::iterate() {
         // Consume the latest MCTS root-bandit leader before each AB iteration.
         // Only the main thread reorders the root list; MCTS publishes an atomic hint.
         if (id == 0) {
-            const Move mctsMove = mcts_hint_probe(RootPos.key());
+            const Move mctsMove = mcts_hint_probe(pos.key());
             if (mctsMove) {
                 auto it = std::find_if(rootMoves.begin(), rootMoves.end(),
                     [&](const RootMove& rm) { return rm.move == mctsMove; });
