@@ -575,7 +575,7 @@ void start_search() {
     std::thread mctsThread;
     if (OptUseMCTS && mctsBudget > 0) {
         if (!QuietSearchOutput)
-            printf("info string StockZero parallel PUCT+AB: mode %s complexity %.2f, simulations %d/%d\\n",
+            printf("info string StockZero parallel PUCT+AB: mode %s complexity %.2f, simulations %d/%d\n",
                 adaptiveMode, SearchComplexity, mctsBudget, OptMCTSSimulations);
         Position mctsPosition = RootPos;
         std::vector<RootMove> mctsRootMoves = rms;
