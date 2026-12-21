@@ -2398,7 +2398,7 @@ void Thread::iterate() {
         // Consume the latest MCTS root-bandit leader before each AB iteration.
         // Only the main thread reorders the root list; MCTS publishes an atomic hint.
         if (id == 0) {
-            const Move mctsMove = mcts_hint_probe(RootPos.key());
+            const Move mctsMove = mcts_hint_probe(pos.key());
             if (mctsMove) {
                 auto it = std::find_if(rootMoves.begin(), rootMoves.end(),
                     [&](const RootMove& rm) { return rm.move == mctsMove; });
@@ -2778,7 +2778,8 @@ static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMo
     root.side = rootSide;
     root.key = rootPos.key();
     Position sim = rootPos;
-    std::deque<MCTSNode> nodeArena;\n    static std::unique_ptr<Thread> leafWorker = std::make_unique<Thread>(1);
+    std::deque<MCTSNode> nodeArena;
+    static std::unique_ptr<Thread> leafWorker = std::make_unique<Thread>(1);
 
     const i64 began = now_ms();
     // Root-bandit only: no recursive MCTS tree and no deep PVS leaf searches.
