@@ -368,9 +368,9 @@ static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMo
         }
 
         if (!selected) break;
-        sim = rootPos;
-        sim.do_move(selected->move);
-        const double value = mcts_leaf_value(*leafWorker, sim, rootSide, 1, 0);
+        Position leaf = rootPos;
+        leaf.do_move(selected->move);
+        const double value = mcts_leaf_value(*leafWorker, leaf, rootSide, 1, 0);
         if (Stop.load(std::memory_order_relaxed)) break;
 
         ++selected->visits;
@@ -405,7 +405,7 @@ static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMo
     if (leader) mcts_hint_store(root.key, leader->move);
 
     if (!QuietSearchOutput)
-        printf("info string StockZero root bandit: %d/%d simulations, %zu root candidates\\n",
+        printf("info string StockZero root bandit: %d/%d simulations, %zu root candidates\n",
             completed, simulations, root.children.size());
 }
 // ----------------------------------------------------------------------------
