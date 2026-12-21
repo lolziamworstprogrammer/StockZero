@@ -128,8 +128,8 @@ int OptNullMinMaterial = 1300;   // null move is off when the mover has less non
 int LMR[64][64];
 
 // Search-tuning parameters. Defaults preserve the original search behavior.
-int OptLMROffset = 80;            // hundredths: original 0.75
-int OptLMRDivisor = 225;          // hundredths: original 2.25
+int OptLMROffset = 110;           // aggressive LMR baseline: 1.10
+int OptLMRDivisor = 185;          // aggressive LMR divisor: 1.85
 int OptRazorMargin = 450;
 int OptReverseFutilityMargin = 130;
 int OptProbCutMargin = 190;
