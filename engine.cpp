@@ -1300,26 +1300,23 @@ int TBLargestPieces = 0;
 struct RootMove { Move move; Value score = -INF, prev = -INF; int selDepth = 0; int mctsVisits = 0; std::vector<Move> pv; };
 
 // MCTS move-ordering sidecar. Main TT entries retain verified AB data.
-struct MCTSHintEntry { std::atomic<U64> key{0}; std::atomic<Move> move{0}; };
+// Pack a 48-bit position-key fingerprint and 16-bit move into one atomic word.
+struct MCTSHintEntry { std::atomic<U64> packed{0}; };
 static constexpr size_t MCTS_HINT_COUNT = 1u << 18;
+static constexpr U64 MCTS_HINT_KEY_MASK = (1ULL << 48) - 1;
 static MCTSHintEntry MCTSHintTable[MCTS_HINT_COUNT];
 static Move mcts_hint_probe(U64 key) {
     if (!key) return 0;
-    const MCTSHintEntry& e = MCTSHintTable[key & (MCTS_HINT_COUNT - 1)];
-    return e.key.load(std::memory_order_acquire) == key
-        ? e.move.load(std::memory_order_relaxed) : 0;
+    const U64 packed = MCTSHintTable[key & (MCTS_HINT_COUNT - 1)].packed.load(std::memory_order_acquire);
+    return (packed >> 16) == (key & MCTS_HINT_KEY_MASK) ? (Move)(packed & 0xFFFF) : 0;
 }
 static void mcts_hint_store(U64 key, Move move) {
     if (!key || !move) return;
-    MCTSHintEntry& e = MCTSHintTable[key & (MCTS_HINT_COUNT - 1)];
-    e.move.store(move, std::memory_order_relaxed);
-    e.key.store(key, std::memory_order_release);
+    const U64 packed = ((key & MCTS_HINT_KEY_MASK) << 16) | (U64)move;
+    MCTSHintTable[key & (MCTS_HINT_COUNT - 1)].packed.store(packed, std::memory_order_release);
 }
 static void mcts_hint_clear() {
-    for (auto& e : MCTSHintTable) {
-        e.key.store(0, std::memory_order_relaxed);
-        e.move.store(0, std::memory_order_relaxed);
-    }
+    for (auto& e : MCTSHintTable) e.packed.store(0, std::memory_order_relaxed);
 }
 // Estimate root difficulty for time allocation; this is not an evaluation.
 struct RootComplexityFeatures {
