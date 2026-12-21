@@ -1267,8 +1267,8 @@ int OptNullMinMaterial = 1300;   // null move is off when the mover has less non
 int LMR[64][64];
 
 // Search-tuning parameters. Defaults preserve the original search behavior.
-int OptLMROffset = 80;            // hundredths: original 0.75
-int OptLMRDivisor = 225;          // hundredths: original 2.25
+int OptLMROffset = 110;           // aggressive LMR baseline: 1.10
+int OptLMRDivisor = 185;          // aggressive LMR divisor: 1.85
 int OptRazorMargin = 450;
 int OptReverseFutilityMargin = 130;
 int OptProbCutMargin = 190;
@@ -2274,28 +2274,33 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
             r -= ttPv;
             r -= inCheck;
 
-            // History-based adjustments. Strong positive history earns a
-            // smaller reduction; consistently poor quiet moves are reduced a
-            // little more. Keep the adjustment bounded and conservative.
+            // Aggressive history-aware LMR:
+            // poor-history quiets are reduced more; promising moves are protected.
             if (quiet) {
-                r -= histScore / 5500;
-                if (histScore > 7000) r--;
-                else if (histScore < -7000) r++;
+                r -= histScore / 4500;
+                if (histScore > 6000) r--;
+                else if (histScore < -5000) r++;
+
+                // Increase reductions for genuinely late quiet moves.
+                // Tactical moves, checks, PV moves and TT moves retain protection.
+                if (depth >= 6) {
+                    if (moveCount >= 12) r += 2;
+                    else if (moveCount >= 6) r++;
+                }
             }
 
-            // When root evaluations have been volatile, search less
-            // aggressively: the current position is less predictable.
+            // Volatile evaluations are less trustworthy: reduce less aggressively.
             if (EvalInstability.load(std::memory_order_relaxed) > 0.55 && quiet)
-                r -= 1;
+                r--;
 
-            // Additional protection for promising moves
+            // Protect early PV moves and the TT move.
             if (moveCount == 2 && PV)
                 r--;
 
             if (ttMove == m)
                 r--;
 
-            // Keep reductions within safe bounds
+            // Never reduce below one ply of child search.
             r = std::clamp(r, 0, std::max(0, childDepth - 1));
 
             int d = childDepth - r;
@@ -3321,8 +3326,8 @@ void uci_loop() {
                 "option name Move Overhead type spin default 30 min 0 max 5000\noption name EvalFile type string default %s\n"
                 "option name SyzygyPath type string default <empty>\noption name SyzygyProbeDepth type spin default 1 min 1 max 100\n"
                 "option name NullMoveMinMaterial type spin default 1300 min 0 max 8000\n"
-                "option name LMROffset type spin default 75 min 0 max 200\n"
-                "option name LMRDivisor type spin default 225 min 100 max 500\n"
+                "option name LMROffset type spin default 110 min 0 max 200\n"
+                "option name LMRDivisor type spin default 185 min 100 max 500\n"
                 "option name RazorMargin type spin default 450 min 100 max 1000\n"
                 "option name ReverseFutilityMargin type spin default 130 min 50 max 300\n"
                 "option name ProbCutMargin type spin default 190 min 50 max 400\n"
