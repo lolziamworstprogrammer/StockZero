@@ -2395,6 +2395,17 @@ void Thread::iterate() {
             while (!Stop && Threads[0]->completedDepth < rootDepth - 1)
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
+        // Consume the latest MCTS root-bandit leader before each AB iteration.
+        // Only the main thread reorders the root list; MCTS publishes an atomic hint.
+        if (id == 0) {
+            const Move mctsMove = mcts_hint_probe(RootPos.key());
+            if (mctsMove) {
+                auto it = std::find_if(rootMoves.begin(), rootMoves.end(),
+                    [&](const RootMove& rm) { return rm.move == mctsMove; });
+                if (it != rootMoves.end() && it != rootMoves.begin())
+                    std::rotate(rootMoves.begin(), it, it + 1);
+            }
+        }
         for (auto& rm : rootMoves) rm.prev = rm.score;
         for (pvIdx = 0; pvIdx < multiPV && !Stop; pvIdx++) {
             selDepth = 0;
@@ -2761,164 +2772,106 @@ static double mcts_leaf_value(
 static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMoves,
     int simulations, bool timeLimited) {
     if (simulations <= 0 || rootMoves.size() < 2) return;
+
     const int rootSide = rootPos.side;
     MCTSNode root;
     root.side = rootSide;
     root.key = rootPos.key();
-    Position sim = rootPos; // retain the full history for Leela's input planes
-    std::deque<MCTSNode> nodeArena;
-    static std::unique_ptr<Thread> leafWorker = std::make_unique<Thread>(1);
+    Position sim = rootPos;
+    std::deque<MCTSNode> nodeArena;\n    static std::unique_ptr<Thread> leafWorker = std::make_unique<Thread>(1);
 
     const i64 began = now_ms();
-    // Run MCTS alongside Alpha-Beta for a meaningful slice of the move budget.
-    // Keep at most 20% of optimum time for the sidecar, capped at one second.
+    // Root-bandit only: no recursive MCTS tree and no deep PVS leaf searches.
+    // Spend at most 2% of optimum time, capped at 100 ms.
     const i64 budget = timeLimited
-        ? std::max<i64>(10, std::min<i64>(1000, OptimumTime / 5))
-        : 250;
+        ? std::max<i64>(5, std::min<i64>(100, OptimumTime / 50))
+        : 40;
     const i64 deadline = began + budget;
     mcts_expand(root, sim, true, rootMoves, *leafWorker, rootSide, deadline);
-    int completed = 0;
 
+    int completed = 0;
     for (int it = 0; it < simulations; ++it) {
         if (Stop.load(std::memory_order_relaxed) || now_ms() >= deadline) break;
-        MCTSNode* node = &root;
-        int ply = 0;
 
-        while (node->expanded && now_ms() < deadline) {
-            const int wideningLimit = std::max(1, (int)(1.5 * std::sqrt((double)node->visits + 1.0)));
-            const bool canExpand = !node->unexpanded.empty() &&
-                (int)node->children.size() < wideningLimit;
-            if (canExpand || node->children.empty()) break;
+        const int wideningLimit = std::max(1,
+            (int)(1.5 * std::sqrt((double)root.visits + 1.0)));
+        MCTSNode* selected = nullptr;
 
-            const double sign = node->side == rootSide ? 1.0 : -1.0;
-            const double parentMean = node->visits ? node->valueSum / node->visits : 0.0;
-            const double cpuctBase = 1.35 + 0.55 * std::log1p((double)node->visits / 19652.0);
-            const double rootN = std::sqrt((double)node->visits + 1.0);
-            MCTSNode* best = nullptr;
-            double bestScore = -1e100;
-            for (MCTSNode* child : node->children) {
-                const double meanRoot = child->visits
-                    ? child->valueSum / child->visits
-                    : parentMean - sign * 0.12;
-                // Implicit-minimax backup: blend rollout mean with the child's
-                // static/PVS estimate, while retaining empirical values as visits grow.
-                const double implicitWeight = OptExperimentalThings && child->hasEval
-                    ? 1.0 / (1.0 + 0.35 * child->visits) : 0.0;
-                const double qRoot = meanRoot * (1.0 - implicitWeight)
-                    + (double)child->evalValue * implicitWeight;
-                const double variance = child->visits > 1
-                    ? std::max(0.0, child->valueSqSum / child->visits - meanRoot * meanRoot)
-                    : 0.25;
-                const double varianceBonus = OptExperimentalThings && child->visits > 1
-                    ? 0.18 * std::sqrt(variance * std::log((double)node->visits + 1.0)
-                        / (double)child->visits) : 0.0;
-                // Slightly temper exploration for quiet continuations; checks
-                // and captures retain full PUCT exploration pressure.
-                const bool forcing = sim.is_capture(child->move) || sim.gives_check(child->move);
-                const double cpuct = forcing ? cpuctBase : cpuctBase * 0.96;
-                const double tacticalBonus = forcing && child->visits == 0 ? 0.025 : 0.0;
-                const double u = cpuct * child->prior * rootN / (1.0 + child->visits);
-                const double score = sign * qRoot + u + varianceBonus + tacticalBonus;
-                if (score > bestScore) { bestScore = score; best = child; }
-            }
-            if (!best) break;
-            sim.do_move(best->move);
-            node = best;
-            ++ply;
-            if (sim.is_draw(ply)) break;
-        }
+        // Progressive widening applies only at the root. Every legal move stays
+        // in the unexpanded pool and can become an AB candidate later.
+        if (!root.unexpanded.empty() &&
+            (int)root.children.size() < wideningLimit) {
+            auto chosen = std::max_element(root.unexpanded.begin(), root.unexpanded.end(),
+                [](const auto& a, const auto& b) { return a.second < b.second; });
+            const Move move = chosen->first;
+            const float prior = chosen->second;
+            *chosen = root.unexpanded.back();
+            root.unexpanded.pop_back();
 
-        // A timed search has no fixed MCTS ply ceiling. The clock is the
-        // stopping condition; if the deadline expires while traversing, undo
-        // the partial path and leave the remaining clock to Alpha-Beta.
-        if (now_ms() >= deadline) {
-            for (int undo = 0; undo < ply; ++undo) sim.undo_move();
-            break;
-        }
-
-        double value = 0.0;
-        if (sim.is_draw(ply)) {
-            value = 0.0;
+            nodeArena.emplace_back();
+            selected = &nodeArena.back();
+            selected->parent = &root;
+            selected->move = move;
+            selected->side = rootSide ^ 1;
+            selected->prior = prior;
+            root.children.push_back(selected);
         } else {
-            if (!node->expanded)
-                mcts_expand(*node, sim, false, rootMoves, *leafWorker, rootSide);
-
-            const int wideningLimit = std::max(1, (int)(1.5 * std::sqrt((double)node->visits + 1.0)));
-            if (!node->unexpanded.empty() && (int)node->children.size() < wideningLimit) {
-                auto chosen = std::max_element(node->unexpanded.begin(), node->unexpanded.end(),
-                    [](const auto& a, const auto& b) { return a.second < b.second; });
-                const Move move = chosen->first;
-                const float prior = chosen->second;
-                *chosen = node->unexpanded.back();
-                node->unexpanded.pop_back();
-
-                sim.do_move(move);
-                ++ply;
-                nodeArena.emplace_back();
-                MCTSNode* child = &nodeArena.back();
-                child->parent = node;
-                child->move = move;
-                child->side = sim.side;
-                child->key = sim.key();
-                child->prior = prior;
-                node->children.emplace_back(child);
-                node = child;
-
-                if (!sim.is_draw(ply))
-                    mcts_expand(*node, sim, false, rootMoves, *leafWorker, rootSide);
-                value = node->hasEval ? node->evalValue :
-                    mcts_leaf_value(*leafWorker, sim, rootSide, ply, 3);
-            } else {
-                value = node->hasEval ? node->evalValue :
-                    mcts_leaf_value(*leafWorker, sim, rootSide, ply, 3);
+            const double rootN = std::sqrt((double)root.visits + 1.0);
+            double bestScore = -1.0e100;
+            for (MCTSNode* child : root.children) {
+                const double q = child->visits
+                    ? child->valueSum / child->visits : 0.0;
+                const double u = 1.25 * child->prior * rootN /
+                    (1.0 + child->visits);
+                const double score = q + u;
+                if (score > bestScore) {
+                    bestScore = score;
+                    selected = child;
+                }
             }
         }
 
-        for (MCTSNode* cur = node; cur; cur = cur->parent) {
-            ++cur->visits;
-            cur->valueSum += value;
-            cur->valueSqSum += value * value;
-        }
+        if (!selected) break;
+        sim = rootPos;
+        sim.do_move(selected->move);
+        const double value = mcts_leaf_value(*leafWorker, sim, rootSide, 1, 0);
+        if (Stop.load(std::memory_order_relaxed)) break;
+
+        ++selected->visits;
+        selected->valueSum += value;
+        selected->valueSqSum += value * value;
+        ++root.visits;
+        root.valueSum += value;
+        root.valueSqSum += value * value;
         ++completed;
-        // Publish the current root leader during search for live AB move ordering.
-        if ((completed & 3) == 0 && !root.children.empty()) {
+
+        if ((completed & 3) == 0) {
             const MCTSNode* leader = nullptr;
             for (const MCTSNode* child : root.children)
-                if (!leader || child->visits > leader->visits) leader = child;
+                if (!leader || child->visits > leader->visits)
+                    leader = child;
             if (leader) mcts_hint_store(root.key, leader->move);
         }
-        for (int undo = 0; undo < ply; ++undo) sim.undo_move();
     }
 
-    auto publish_hint = [](const MCTSNode& node) {
-        const MCTSNode* best = nullptr;
-        for (const MCTSNode* child : node.children)
-            if (!best || child->visits > best->visits) best = child;
-        if (best && node.key) mcts_hint_store(node.key, best->move);
-    };
-    publish_hint(root);
-    for (const MCTSNode& node : nodeArena) publish_hint(node);
-    if (root.children.empty()) return;
-
+    const MCTSNode* leader = nullptr;
     for (RootMove& rm : rootMoves) {
         rm.mctsVisits = 0;
-        for (const MCTSNode* child : root.children)
-            if (child->move == rm.move) { rm.mctsVisits = child->visits; break; }
+        for (const MCTSNode* child : root.children) {
+            if (child->move == rm.move) {
+                rm.mctsVisits = child->visits;
+                break;
+            }
+        }
     }
-    std::stable_sort(rootMoves.begin(), rootMoves.end(),
-        [](const RootMove& a, const RootMove& b) { return a.mctsVisits > b.mctsVisits; });
+    for (const MCTSNode* child : root.children)
+        if (!leader || child->visits > leader->visits) leader = child;
+    if (leader) mcts_hint_store(root.key, leader->move);
 
     if (!QuietSearchOutput)
-        printf("info string StockZero PUCT: %d/%d simulations, %s priors, progressive widening, FPU\n",
-            completed, simulations,
-#ifdef USE_LEELA
-            root.hasEval ? "Leela policy/WDL" : "fallback"
-#else
-            "NNUE/PVS"
-#endif
-        );
+        printf("info string StockZero root bandit: %d/%d simulations, %zu root candidates\\n",
+            completed, simulations, root.children.size());
 }
-
 // ----------------------------------------------------------------------------
 //  Search driver / UCI
 // ----------------------------------------------------------------------------
