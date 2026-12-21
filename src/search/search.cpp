@@ -973,28 +973,33 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
             r -= ttPv;
             r -= inCheck;
 
-            // History-based adjustments. Strong positive history earns a
-            // smaller reduction; consistently poor quiet moves are reduced a
-            // little more. Keep the adjustment bounded and conservative.
+            // Aggressive history-aware LMR:
+            // poor-history quiets are reduced more; promising moves are protected.
             if (quiet) {
-                r -= histScore / 5500;
-                if (histScore > 7000) r--;
-                else if (histScore < -7000) r++;
+                r -= histScore / 4500;
+                if (histScore > 6000) r--;
+                else if (histScore < -5000) r++;
+
+                // Increase reductions for genuinely late quiet moves.
+                // Tactical moves, checks, PV moves and TT moves retain protection.
+                if (depth >= 6) {
+                    if (moveCount >= 12) r += 2;
+                    else if (moveCount >= 6) r++;
+                }
             }
 
-            // When root evaluations have been volatile, search less
-            // aggressively: the current position is less predictable.
+            // Volatile evaluations are less trustworthy: reduce less aggressively.
             if (EvalInstability.load(std::memory_order_relaxed) > 0.55 && quiet)
-                r -= 1;
+                r--;
 
-            // Additional protection for promising moves
+            // Protect early PV moves and the TT move.
             if (moveCount == 2 && PV)
                 r--;
 
             if (ttMove == m)
                 r--;
 
-            // Keep reductions within safe bounds
+            // Never reduce below one ply of child search.
             r = std::clamp(r, 0, std::max(0, childDepth - 1));
 
             int d = childDepth - r;
