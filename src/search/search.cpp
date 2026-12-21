@@ -256,6 +256,8 @@ struct Thread {
     U64 localNodes = 0;
     // Per-iteration search-order diagnostics; thread-local to avoid hot-loop atomics.
     U64 diagSearchNodes = 0, diagMovesSearched = 0;
+    U64 diagTTHits = 0, diagTTCutoffs = 0;
+    U64 diagLMRSearches = 0, diagLMRResearches = 0, diagLMRFailHigh = 0, diagLMRReducedPlies = 0;
     U64 diagBetaCutoffs = 0, diagFirstMoveCutoffs = 0, diagTTMoveCutoffs = 0;
     U64 diagLmpPrunes = 0, diagHistoryPrunes = 0, diagFutilityPrunes = 0;
     U64 diagSeePrunes = 0, diagHistoryProtected = 0;
@@ -548,6 +550,8 @@ void Thread::print_info(int depth) {
     if (QuietSearchOutput) return;
     U64 searchNodes = 0, movesSearched = 0, betaCutoffs = 0;
     U64 firstMoveCutoffs = 0, ttMoveCutoffs = 0;
+    U64 ttHits = 0, ttCutoffs = 0;
+    U64 lmrSearches = 0, lmrResearches = 0, lmrFailHigh = 0, lmrReducedPlies = 0;
     U64 lmpPrunes = 0, historyPrunes = 0, futilityPrunes = 0;
     U64 seePrunes = 0, historyProtected = 0;
     U64 qNodes = 0, qEvals = 0, qTTHits = 0, qTTCutoffs = 0;
@@ -567,6 +571,12 @@ void Thread::print_info(int depth) {
         betaCutoffs += t->diagBetaCutoffs;
         firstMoveCutoffs += t->diagFirstMoveCutoffs;
         ttMoveCutoffs += t->diagTTMoveCutoffs;
+        ttHits += t->diagTTHits;
+        ttCutoffs += t->diagTTCutoffs;
+        lmrSearches += t->diagLMRSearches;
+        lmrResearches += t->diagLMRResearches;
+        lmrFailHigh += t->diagLMRFailHigh;
+        lmrReducedPlies += t->diagLMRReducedPlies;
         lmpPrunes += t->diagLmpPrunes;
         historyPrunes += t->diagHistoryPrunes;
         futilityPrunes += t->diagFutilityPrunes;
@@ -596,6 +606,13 @@ void Thread::print_info(int depth) {
         (unsigned long long)firstMoveCutoffs,
         betaCutoffs ? 100.0 * (double)firstMoveCutoffs / (double)betaCutoffs : 0.0,
         (unsigned long long)ttMoveCutoffs);
+    printf("info string ttstats depth %d hits %llu cutoffs %llu hit_rate %.2f%%\n",
+        depth, (unsigned long long)ttHits, (unsigned long long)ttCutoffs,
+        searchNodes ? 100.0 * (double)ttHits / (double)searchNodes : 0.0);
+    printf("info string lmrstats depth %d reduced_searches %llu researches %llu fail_high %llu avg_reduction %.2f\n",
+        depth, (unsigned long long)lmrSearches, (unsigned long long)lmrResearches,
+        (unsigned long long)lmrFailHigh,
+        lmrSearches ? (double)lmrReducedPlies / (double)lmrSearches : 0.0);
     printf("info string pruning depth %d lmp %llu history %llu futility %llu see %llu history_protected %llu\n",
         depth, (unsigned long long)lmpPrunes, (unsigned long long)historyPrunes,
         (unsigned long long)futilityPrunes, (unsigned long long)seePrunes,
@@ -769,11 +786,15 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
     U64 key = pos.key() ^ (excluded ? (U64)excluded * 0x9E3779B97F4A7C15ULL : 0);
     TTable::Cl& tte = TT.at(key);   // computed once; reused by every probe/store below on this same key
     TTData tt; bool hit = TT.probe(tte, key, ply, tt);
+    if (OptDebug && hit) ++diagTTHits;
     Move ttMove = root ? rootMoves[pvIdx].pv.empty() ? 0 : rootMoves[pvIdx].pv[0] : (hit ? tt.move : 0);
     Value ttValue = hit ? tt.score : NONE;
     bool ttPv = PV || (hit && tt.pv);
     if (!PV && !excluded && hit && tt.depth >= depth && ttValue != NONE && pos.rule50() < 90 &&
-        (tt.bound == B_EXACT || (tt.bound & B_LOWER ? ttValue >= beta : ttValue <= alpha))) return ttValue;
+        (tt.bound == B_EXACT || (tt.bound & B_LOWER ? ttValue >= beta : ttValue <= alpha))) {
+        if (OptDebug) ++diagTTCutoffs;
+        return ttValue;
+    }
 
 #ifdef USE_FATHOM
     if (!root && !excluded && TBLargestPieces && pos.rule50() == 0 && !pos.castling() && popcount(pos.occ()) <= TBLargestPieces &&
@@ -1005,8 +1026,15 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
             r = std::clamp(r, 0, std::max(0, childDepth - 1));
 
             int d = childDepth - r;
+            if (OptDebug && d < childDepth) {
+                ++diagLMRSearches;
+                diagLMRReducedPlies += (U64)(childDepth - d);
+            }
             v = -search<false>(-alpha - 1, -alpha, d, ply + 1, true);
-            if (v > alpha && d < childDepth) v = -search<false>(-alpha - 1, -alpha, childDepth, ply + 1, !cutNode);
+            if (v > alpha && d < childDepth) {
+                if (OptDebug) { ++diagLMRResearches; ++diagLMRFailHigh; }
+                v = -search<false>(-alpha - 1, -alpha, childDepth, ply + 1, !cutNode);
+            }
         }
         else if (!PV || moveCount > 1) v = -search<false>(-alpha - 1, -alpha, childDepth, ply + 1, !cutNode);
         else v = alpha + 1;
@@ -1072,6 +1100,8 @@ void Thread::iterate() {
     int stability = 0; Move lastBest = 0;
     for (rootDepth = 1; rootDepth <= maxDepth && !Stop; rootDepth++) {
         diagSearchNodes = diagMovesSearched = 0;
+        diagTTHits = diagTTCutoffs = 0;
+        diagLMRSearches = diagLMRResearches = diagLMRFailHigh = diagLMRReducedPlies = 0;
         diagBetaCutoffs = diagFirstMoveCutoffs = diagTTMoveCutoffs = 0;
         diagLmpPrunes = diagHistoryPrunes = diagFutilityPrunes = 0;
         diagSeePrunes = diagHistoryProtected = 0;
