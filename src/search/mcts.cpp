@@ -211,13 +211,13 @@ static void mcts_expand(
         }
         std::stable_sort(candidateOrder.begin(), candidateOrder.end(),
             [&](size_t a, size_t b) { return scores[a] > scores[b]; });
-        const size_t candidateCount = std::min<size_t>(rootMoves.size(), 4);
+        const size_t candidateCount = std::min<size_t>(rootMoves.size(), 2);
         size_t pvsScored = 0;
         for (size_t j = 0; j < candidateCount; ++j) {
             if (Stop.load(std::memory_order_relaxed) || (deadline && now_ms() >= deadline))
                 break;
             const size_t index = candidateOrder[j];
-            scores[index] = mcts_pvs_prior(worker, pos, rootMoves[index].move, 2);
+            scores[index] = mcts_pvs_prior(worker, pos, rootMoves[index].move, 1);
             ++pvsScored;
         }
         const double maxScore = *std::max_element(scores.begin(), scores.end());
