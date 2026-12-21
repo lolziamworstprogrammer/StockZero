@@ -427,6 +427,13 @@ static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMo
             cur->valueSqSum += value * value;
         }
         ++completed;
+        // Publish the current root leader during search for live AB move ordering.
+        if ((completed & 3) == 0 && !root.children.empty()) {
+            const MCTSNode* leader = nullptr;
+            for (const MCTSNode* child : root.children)
+                if (!leader || child->visits > leader->visits) leader = child;
+            if (leader) mcts_hint_store(root.key, leader->move);
+        }
         for (int undo = 0; undo < ply; ++undo) sim.undo_move();
     }
 
@@ -533,6 +540,12 @@ void start_search() {
     // Clock-aware mode selection. Pure PVS/Alpha-Beta is the panic mode;
     // PUCT is only a small strategic sidecar when the clock can afford it.
     // When enabled, Leela policy/WDL supplies MCTS priors and leaf values.
+    // A clock below 60 seconds is AB-only. At exactly 60 seconds, hybrid is allowed.
+    const bool mctsClockEligible =
+        (!LIM.timeGiven || LIM.time[us] >= 60000) &&
+        (!LIM.movetime || LIM.movetime >= 60000);
+    if (!mctsClockEligible) mctsBudget = 0;
+
     const char* adaptiveMode = "AB";
     if (OptUseMCTS && mctsBudget > 0) {
         if (UseTime && OptAdaptiveTime) {
@@ -556,18 +569,26 @@ void start_search() {
             adaptiveMode, (long long)OptimumTime, (long long)MaximumTime,
             (long long)(LIM.timeGiven ? LIM.time[us] : 0), SearchComplexity);
     }
-    if (OptUseMCTS && mctsBudget > 0) {
-        if (!QuietSearchOutput)
-            printf("info string StockZero adaptive PUCT: mode %s complexity %.2f, simulations %d/%d\n",
-                adaptiveMode, SearchComplexity, mctsBudget, OptMCTSSimulations);
-        run_root_mcts(RootPos, rms, mctsBudget, UseTime);
-    }
     while ((int)Threads.size() < OptThreads) Threads.emplace_back(new Thread((int)Threads.size()));
     while ((int)Threads.size() > OptThreads) Threads.pop_back();
     for (auto& t : Threads) { t->pos.copy_from(RootPos); t->rootMoves = rms; t->nodes = 0; t->localNodes = 0; t->completedDepth = 0; }
+    std::thread mctsThread;
+    if (OptUseMCTS && mctsBudget > 0) {
+        if (!QuietSearchOutput)
+            printf("info string StockZero parallel PUCT+AB: mode %s complexity %.2f, simulations %d/%d\\n",
+                adaptiveMode, SearchComplexity, mctsBudget, OptMCTSSimulations);
+        Position mctsPosition = RootPos;
+        std::vector<RootMove> mctsRootMoves = rms;
+        const bool mctsTimeLimited = UseTime;
+        mctsThread = std::thread([mctsPosition = std::move(mctsPosition),
+            mctsRootMoves = std::move(mctsRootMoves), mctsBudget, mctsTimeLimited]() mutable {
+            run_root_mcts(mctsPosition, mctsRootMoves, mctsBudget, mctsTimeLimited);
+        });
+    }
     std::vector<std::thread> helpers;
     for (size_t i = 1; i < Threads.size(); i++) helpers.emplace_back([i] { Threads[i]->iterate(); });
     Threads[0]->iterate();
+    if (mctsThread.joinable()) mctsThread.join();
     while (!Stop && (Pondering || LIM.infinite)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     Stop = true;
     for (auto& h : helpers) h.join();
