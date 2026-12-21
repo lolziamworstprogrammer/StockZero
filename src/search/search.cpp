@@ -623,6 +623,10 @@ void Thread::print_info(int depth) {
         (unsigned long long)qDelta, (unsigned long long)qSEE,
         (unsigned long long)qIllegal, (unsigned long long)qMoves,
         (unsigned long long)qEvasions);
+    const U64 allSearchNodes = searchNodes + qNodes;
+    printf("info string nodebalance depth %d main %llu qsearch %llu qsearch_share %.2f%%\\n",
+        depth, (unsigned long long)searchNodes, (unsigned long long)qNodes,
+        allSearchNodes ? 100.0 * (double)qNodes / (double)allSearchNodes : 0.0);
     }
     fflush(stdout);
 }
