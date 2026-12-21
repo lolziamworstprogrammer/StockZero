@@ -2770,10 +2770,10 @@ static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMo
     static std::unique_ptr<Thread> leafWorker = std::make_unique<Thread>(1);
 
     const i64 began = now_ms();
-    // Clock-controlled MCTS is deliberately a small sidecar. Do not
-    // cap its tree/PV depth: let the deadline and simulation budget govern it.
+    // Run MCTS alongside Alpha-Beta for a meaningful slice of the move budget.
+    // Keep at most 20% of optimum time for the sidecar, capped at one second.
     const i64 budget = timeLimited
-        ? std::max<i64>(1, std::min<i64>(40, OptimumTime / 16))
+        ? std::max<i64>(10, std::min<i64>(1000, OptimumTime / 5))
         : 250;
     const i64 deadline = began + budget;
     mcts_expand(root, sim, true, rootMoves, *leafWorker, rootSide, deadline);
