@@ -1085,6 +1085,17 @@ void Thread::iterate() {
             while (!Stop && Threads[0]->completedDepth < rootDepth - 1)
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
+        // Consume the latest MCTS root-bandit leader before each AB iteration.
+        // Only the main thread reorders the root list; MCTS publishes an atomic hint.
+        if (id == 0) {
+            const Move mctsMove = mcts_hint_probe(RootPos.key());
+            if (mctsMove) {
+                auto it = std::find_if(rootMoves.begin(), rootMoves.end(),
+                    [&](const RootMove& rm) { return rm.move == mctsMove; });
+                if (it != rootMoves.end() && it != rootMoves.begin())
+                    std::rotate(rootMoves.begin(), it, it + 1);
+            }
+        }
         for (auto& rm : rootMoves) rm.prev = rm.score;
         for (pvIdx = 0; pvIdx < multiPV && !Stop; pvIdx++) {
             selDepth = 0;
