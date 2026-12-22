@@ -323,9 +323,6 @@ struct MovePicker {
     bool qs, inCheck;
     Move tt = 0, mcts = 0, cm = 0, ml[256], bad[256], given[4] = { 0, 0, 0, 0 };   // killer1, killer2, counter actually returned
     int sc[256];
-    bool useCont1 = false;
-    bool useCont2 = false;
-    bool useCont4 = false;
 
     MovePicker(Thread& t, int p, Move ttMove, bool qsearch);
     int quiet_score(Move m) const;
@@ -365,17 +362,6 @@ MovePicker::MovePicker(Thread& t, int p, Move ttMove, bool qsearch) : th(t), pos
         Move pm = th.ss[ply - 1].cur; cm = th.counter[pos.board[mto(pm)]][mto(pm)];
 
     }
-    useCont1 = ply >= 1 &&
-        th.ss[ply - 1].cur &&
-        th.ss[ply - 1].cur != NULLMV;
-
-    useCont2 = ply >= 2 &&
-        th.ss[ply - 2].cur &&
-        th.ss[ply - 2].cur != NULLMV;
-
-    useCont4 = ply >= 4 &&
-        th.ss[ply - 4].cur &&
-        th.ss[ply - 4].cur != NULLMV;
 }
 int MovePicker::capture_score(Move m) const {
     int from = mfrom(m);
