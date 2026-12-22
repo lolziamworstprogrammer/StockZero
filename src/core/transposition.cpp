@@ -130,10 +130,10 @@ int LMR[64][64];
 // Search-tuning parameters. Defaults preserve the original search behavior.
 int OptLMROffset = 110;           // aggressive LMR baseline: 1.10
 int OptLMRDivisor = 185;          // aggressive LMR divisor: 1.85
-int OptRazorMargin = 450;
-int OptReverseFutilityMargin = 130;
-int OptProbCutMargin = 190;
-int OptFutilityBase = 140;
+int OptRazorMargin = 380;
+int OptReverseFutilityMargin = 105;
+int OptProbCutMargin = 160;
+int OptFutilityBase = 110;
 
 void init_lmr() {
     const double offset = OptLMROffset / 100.0;
