@@ -72,7 +72,7 @@ struct TTable {
             const int flags = (int)((d >> 56) & 7);
             // Keep deep, exact and PV entries longer; age still dominates stale data.
             const int s = depth - 8 * age
-                + ((flags & B_EXACT) ? 4 : 0)
+                + (((flags & 3) == B_EXACT) ? 4 : 0)
                 + ((flags & 4) ? 2 : 0);
             if (s < repScore) { repScore = s; rep = &c.e[i]; }
         }
@@ -109,11 +109,11 @@ struct Limits {
 };
 Limits LIM;
 std::atomic<bool> Stop{ false }, Pondering{ false };
-i64 StartTime, OptimumTime, MaximumTime;
+std::atomic<i64> StartTime{0};
+i64 OptimumTime, MaximumTime;
 bool UseTime = false;
 int OptHash = 64, OptThreads = 1, OptMultiPV = 1, OptOverhead = 30, OptSyzProbeDepth = 1;
 bool OptPonder = true;
-bool OptExperimentalThings = false; // enables the experimental search bundle
 bool OptAdaptiveTime = true;
 bool OptDebug = false; // UCI Debug: print searchstats and qsearchstats
 double SearchComplexity = 0.5; // root-position estimate in [0, 1]
@@ -146,7 +146,7 @@ void init_lmr() {
     }
 }
 std::string ExeDir;
-std::string OptSyzPath = "<empty>", OptEvalFile = "nn-baff1ede1f90.nnue";   // back to the fast (SIMD, incremental) net by default; set EvalFile yourself to use the SF16.1 or v16 nets, with the speed trade-off noted in the README
+std::string OptSyzPath = "<empty>", OptEvalFile = "nn-baff1ede1f90.nnue";   // default embedded SF16.1 small net; its feature accumulators are currently rebuilt per evaluation
 std::atomic<U64> TBHits{ 0 };
 int TBLargestPieces = 0;
 

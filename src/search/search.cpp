@@ -194,8 +194,9 @@ static int choose_mcts_budget(
     double complexity,
     int maximum
 ) {
-    if (maximum <= 0 || !OptAdaptiveMCTS)
-        return 0;
+    if (maximum <= 0) return 0;
+    // Non-adaptive mode uses the configured fixed simulation budget.
+    if (!OptAdaptiveMCTS) return maximum;
 
     if (pos.in_check())
         return 0;
@@ -255,16 +256,16 @@ struct Thread {
     // Keep the recursive hot path thread-local; publish in 1024-node batches.
     U64 localNodes = 0;
     // Per-iteration search-order diagnostics; thread-local to avoid hot-loop atomics.
-    U64 diagSearchNodes = 0, diagMovesSearched = 0;
-    U64 diagTTHits = 0, diagTTCutoffs = 0;
-    U64 diagLMRSearches = 0, diagLMRResearches = 0, diagLMRFailHigh = 0, diagLMRReducedPlies = 0;
-    U64 diagBetaCutoffs = 0, diagFirstMoveCutoffs = 0, diagTTMoveCutoffs = 0;
-    U64 diagLmpPrunes = 0, diagHistoryPrunes = 0, diagFutilityPrunes = 0;
-    U64 diagSeePrunes = 0, diagHistoryProtected = 0;
-    // Thread-local qsearch counters: no atomics in the recursive hot path.
-    U64 qsNodes = 0, qsEvals = 0, qsTTHits = 0, qsTTCutoffs = 0;
-    U64 qsDeltaPrunes = 0, qsSEEPrunes = 0, qsIllegalMoves = 0;
-    U64 qsMovesSearched = 0, qsCheckEvasions = 0;
+    std::atomic<U64> diagSearchNodes{0}, diagMovesSearched{0};
+    std::atomic<U64> diagTTProbes{0}, diagTTHits{0}, diagTTCutoffs{0};
+    std::atomic<U64> diagLMRSearches{0}, diagLMRResearches{0}, diagLMRFailHigh{0}, diagLMRReducedPlies{0};
+    std::atomic<U64> diagBetaCutoffs{0}, diagFirstMoveCutoffs{0}, diagTTMoveCutoffs{0};
+    std::atomic<U64> diagLmpPrunes{0}, diagHistoryPrunes{0}, diagFutilityPrunes{0};
+    std::atomic<U64> diagSeePrunes{0}, diagHistoryProtected{0};
+    // Atomic snapshots prevent races when the main thread prints helper-thread diagnostics.
+    std::atomic<U64> qsNodes{0}, qsEvals{0}, qsTTHits{0}, qsTTCutoffs{0};
+    std::atomic<U64> qsDeltaPrunes{0}, qsSEEPrunes{0}, qsIllegalMoves{0};
+    std::atomic<U64> qsMovesSearched{0}, qsCheckEvasions{0};
     int rootDepth = 0, selDepth = 0, pvIdx = 0;
     std::atomic<int> completedDepth{ 0 };
     std::vector<RootMove> rootMoves;
@@ -627,7 +628,7 @@ void Thread::check_limits() {
 
 void Thread::print_info(int depth) {
     if (QuietSearchOutput) return;
-    U64 searchNodes = 0, movesSearched = 0, betaCutoffs = 0;
+    U64 searchNodes = 0, movesSearched = 0, betaCutoffs = 0, ttProbes = 0;
     U64 firstMoveCutoffs = 0, ttMoveCutoffs = 0;
     U64 ttHits = 0, ttCutoffs = 0;
     U64 lmrSearches = 0, lmrResearches = 0, lmrFailHigh = 0, lmrReducedPlies = 0;
@@ -645,13 +646,14 @@ void Thread::print_info(int depth) {
         qIllegal += t->qsIllegalMoves;
         qMoves += t->qsMovesSearched;
         qEvasions += t->qsCheckEvasions;
-        searchNodes += t->diagSearchNodes;
-        movesSearched += t->diagMovesSearched;
+        searchNodes += t->diagSearchNodes.load(std::memory_order_relaxed);
+        movesSearched += t->diagMovesSearched.load(std::memory_order_relaxed);
         betaCutoffs += t->diagBetaCutoffs;
         firstMoveCutoffs += t->diagFirstMoveCutoffs;
         ttMoveCutoffs += t->diagTTMoveCutoffs;
-        ttHits += t->diagTTHits;
-        ttCutoffs += t->diagTTCutoffs;
+        ttProbes += t->diagTTProbes.load(std::memory_order_relaxed);
+        ttHits += t->diagTTHits.load(std::memory_order_relaxed);
+        ttCutoffs += t->diagTTCutoffs.load(std::memory_order_relaxed);
         lmrSearches += t->diagLMRSearches;
         lmrResearches += t->diagLMRResearches;
         lmrFailHigh += t->diagLMRFailHigh;
@@ -687,7 +689,7 @@ void Thread::print_info(int depth) {
         (unsigned long long)ttMoveCutoffs);
     printf("info string ttstats depth %d hits %llu cutoffs %llu hit_rate %.2f%%\n",
         depth, (unsigned long long)ttHits, (unsigned long long)ttCutoffs,
-        searchNodes ? 100.0 * (double)ttHits / (double)searchNodes : 0.0);
+        ttProbes ? 100.0 * (double)ttHits / (double)ttProbes : 0.0);
     printf("info string lmrstats depth %d reduced_searches %llu researches %llu fail_high %llu avg_reduction %.2f\n",
         depth, (unsigned long long)lmrSearches, (unsigned long long)lmrResearches,
         (unsigned long long)lmrFailHigh,
@@ -870,6 +872,7 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
     Move excluded = ss[ply].excluded;
     U64 key = pos.key() ^ (excluded ? (U64)excluded * 0x9E3779B97F4A7C15ULL : 0);
     TTable::Cl& tte = TT.at(key);   // computed once; reused by every probe/store below on this same key
+    if (OptDebug) ++diagTTProbes;
     TTData tt; bool hit = TT.probe(tte, key, ply, tt);
     if (OptDebug && hit) ++diagTTHits;
     Move ttMove = root ? rootMoves[pvIdx].pv.empty() ? 0 : rootMoves[pvIdx].pv[0] : (hit ? tt.move : 0);
@@ -1199,7 +1202,7 @@ void Thread::iterate() {
     int stability = 0; Move lastBest = 0;
     for (rootDepth = 1; rootDepth <= maxDepth && !Stop; rootDepth++) {
         diagSearchNodes = diagMovesSearched = 0;
-        diagTTHits = diagTTCutoffs = 0;
+        diagTTProbes = diagTTHits = diagTTCutoffs = 0;
         diagLMRSearches = diagLMRResearches = diagLMRFailHigh = diagLMRReducedPlies = 0;
         diagBetaCutoffs = diagFirstMoveCutoffs = diagTTMoveCutoffs = 0;
         diagLmpPrunes = diagHistoryPrunes = diagFutilityPrunes = 0;

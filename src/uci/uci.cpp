@@ -160,9 +160,19 @@ void wait_search() { if (SearchThread.joinable()) SearchThread.join(); }
 
 void init_syzygy() {
 #ifdef USE_FATHOM
-    if (OptSyzPath != "<empty>" && !OptSyzPath.empty()) { tb_init(OptSyzPath.c_str()); TBLargestPieces = TB_LARGEST; printf("info string Syzygy: up to %d-man tablebases\n", TBLargestPieces); }
+    // Release any previous mapping before changing or disabling the path.
+    tb_free();
+    TBLargestPieces = 0;
+    if (OptSyzPath != "<empty>" && !OptSyzPath.empty()) {
+        if (tb_init(OptSyzPath.c_str())) {
+            TBLargestPieces = TB_LARGEST;
+            printf("info string Syzygy: up to %d-man tablebases\n", TBLargestPieces);
+        } else {
+            puts("info string Syzygy initialization failed");
+        }
+    }
 #else
-    if (OptSyzPath != "<empty>") puts("info string Syzygy support not compiled in (build with -DUSE_FATHOM)");
+    if (OptSyzPath != "<empty>" && !OptSyzPath.empty()) puts("info string Syzygy support not compiled in (build with -DUSE_FATHOM)");
 #endif
 }
 
@@ -221,7 +231,7 @@ void load_nnue() {
             "test against) and recomputes from scratch every call, so it is much slower than the old net. Set "
             "AllowExperimentalNet to false to refuse these nets and fall back to material eval instead.");
     }
-    else printf("info string ERROR: could not load NNUE file '%s' (using material eval)\n", OptEvalFile.c_str());
+    else printf("info string ERROR: could not load NNUE file '%s' (using material eval)\n", OptHash, OptThreads, OptLMROffset, OptLMRDivisor, OptRazorMargin, OptReverseFutilityMargin, OptProbCutMargin, OptFutilityBase, OptEvalFile.c_str());
     fflush(stdout);
 }
 
@@ -263,22 +273,22 @@ void uci_loop() {
         is >> tok;
         if (tok == "uci") {
             puts("id name StockZero experimental 0.1\nid author StockZero project");
-            printf("option name Hash type spin default 64 min 1 max 65536\noption name Threads type spin default 1 min 1 max 512\n"
+            printf("option name Hash type spin default %d min 1 max 65536\noption name Threads type spin default %d min 1 max 512\n"
                 "option name MultiPV type spin default 1 min 1 max 256\noption name Ponder type check default true\noption name AdaptiveTime type check default true\noption name Debug type check default false\n"
                 "option name Move Overhead type spin default 30 min 0 max 5000\noption name EvalFile type string default %s\n"
                 "option name SyzygyPath type string default <empty>\noption name SyzygyProbeDepth type spin default 1 min 1 max 100\n"
                 "option name NullMoveMinMaterial type spin default 1300 min 0 max 8000\n"
-                "option name LMROffset type spin default 110 min 0 max 200\n"
-                "option name LMRDivisor type spin default 185 min 100 max 500\n"
-                "option name RazorMargin type spin default 450 min 100 max 1000\n"
-                "option name ReverseFutilityMargin type spin default 130 min 50 max 300\n"
-                "option name ProbCutMargin type spin default 190 min 50 max 400\n"
-                "option name FutilityBase type spin default 140 min 50 max 300\n"
+                "option name LMROffset type spin default %d min 0 max 200\n"
+                "option name LMRDivisor type spin default %d min 100 max 500\n"
+                "option name RazorMargin type spin default %d min 100 max 1000\n"
+                "option name ReverseFutilityMargin type spin default %d min 50 max 300\n"
+                "option name ProbCutMargin type spin default %d min 50 max 400\n"
+                "option name FutilityBase type spin default %d min 50 max 300\n"
                 "option name AllowExperimentalNet type check default true\n"
                 "option name UseMCTS type check default true\n"
                 "option name AdaptiveMCTS type check default true\n"
                 "option name MCTSSimulations type spin default 256 min 0 max 100000\n"
-                "option name experimentalthings type check default false\n"
+                ""
                 "option name Clear Hash type button\n", OptEvalFile.c_str());
 #ifdef USE_LEELA
 #ifdef EMBED_LEELA
@@ -305,8 +315,8 @@ void uci_loop() {
             else if (name == "Ponder") OptPonder = val == "true";
             else if (name == "AdaptiveTime") OptAdaptiveTime = val == "true";
             else if (name == "Debug") OptDebug = val == "true";
-            else if (name == "Move Overhead") OptOverhead = I();
-            else if (name == "SyzygyProbeDepth") OptSyzProbeDepth = I();
+            else if (name == "Move Overhead") OptOverhead = std::clamp(I(), 0, 5000);
+            else if (name == "SyzygyProbeDepth") OptSyzProbeDepth = std::clamp(I(), 1, 100);
             else if (name == "NullMoveMinMaterial") OptNullMinMaterial = std::clamp(I(), 0, 8000);
             else if (name == "LMROffset") { OptLMROffset = std::clamp(I(), 0, 200); init_lmr(); }
             else if (name == "LMRDivisor") { OptLMRDivisor = std::clamp(I(), 100, 500); init_lmr(); }
@@ -338,7 +348,6 @@ void uci_loop() {
             else if (name == "UseMCTS") OptUseMCTS = val == "true";
             else if (name == "AdaptiveMCTS") OptAdaptiveMCTS = val == "true";
             else if (name == "MCTSSimulations") OptMCTSSimulations = std::clamp(I(), 0, 100000);
-            else if (name == "experimentalthings") OptExperimentalThings = val == "true";
             else if (name == "Clear Hash") TT.clear();
         }
         else if (tok == "position") {

@@ -351,8 +351,20 @@ struct Position
     }
 
     int gen(Move* ml, int mode) const;
+    bool insufficient_material() const {
+        if (byType[PAWN] || byType[ROOK] || byType[QUEEN]) return false;
+        const U64 knights = byType[KNIGHT], bishops = byType[BISHOP];
+        if (popcount(knights | bishops) <= 1) return true;
+        if (knights) return false;
+        // Bishops-only positions are dead if every bishop occupies one square colour.
+        constexpr U64 LIGHT_SQUARES = 0x55AA55AA55AA55AAULL;
+        const U64 light = bishops & LIGHT_SQUARES;
+        const U64 dark = bishops & ~LIGHT_SQUARES;
+        return !light || !dark;
+    }
     bool is_draw(int ply) const {
         const StateInfo& s = st[sp];
+        if (insufficient_material()) return true;
         if (s.rule50 > 99) {
             if (!s.checkers) return true;
             Move tmp[256]; int n = gen(tmp, GEN_ALL);
