@@ -454,6 +454,13 @@ void start_search() {
         }
         puts("bestmove 0000"); fflush(stdout); return;
     }
+    // Insufficient material is an automatic draw even at the root.
+    if (RootPos.insufficient_material()) {
+        puts("info depth 0 score cp 0");
+        printf("bestmove %s\\n", move_str(rms.front().move).c_str());
+        fflush(stdout);
+        return;
+    }
 #ifdef USE_FATHOM
     if (TBLargestPieces && popcount(RootPos.occ()) <= TBLargestPieces && !RootPos.castling()) {
         unsigned res[TB_MAX_MOVES];
