@@ -416,32 +416,59 @@ void update_correction_history(int side, U64 key, int bonus) {
 // Weighted, scale-stable history blend. Each available context contributes
 // according to its weight; dividing by the active weight sum keeps the score
 // on the same approximate scale at shallow and deep plies.
-static int combined_quiet_history(
+struct QuietHistoryStats {
+    int score = 0;
+    int disagreement = 0;
+};
+
+// Blend the available history contexts on a common scale. Disagreement is
+// their weighted mean absolute deviation from the blend, used as uncertainty.
+static QuietHistoryStats quiet_history_stats(
     const Thread& th, const Position& pos, int ply, Move m
 ) {
     const int from = mfrom(m), to = mto(m);
     const int piece = pos.board[from];
-    int weighted = 4 * (int)th.hist[pos.side][from][to];
-    int weight = 4;
+    int values[4], weights[4], count = 0;
+    values[count] = th.hist[pos.side][from][to]; weights[count++] = 4;
 
     if (ply >= 1 && th.ss[ply - 1].cur && th.ss[ply - 1].cur != NULLMV) {
-        weighted += 3 * (int)th.ss[ply - 1].cont[piece][to];
-        weight += 3;
+        values[count] = th.ss[ply - 1].cont[piece][to]; weights[count++] = 3;
     }
     if (ply >= 2 && th.ss[ply - 2].cur && th.ss[ply - 2].cur != NULLMV) {
-        weighted += 2 * (int)th.ss[ply - 2].cont[piece][to];
-        weight += 2;
+        values[count] = th.ss[ply - 2].cont[piece][to]; weights[count++] = 2;
     }
     if (ply >= 4 && th.ss[ply - 4].cur && th.ss[ply - 4].cur != NULLMV) {
-        weighted += (int)th.ss[ply - 4].cont[piece][to];
-        weight += 1;
+        values[count] = th.ss[ply - 4].cont[piece][to]; weights[count++] = 1;
     }
 
-    return weighted / weight;
+    int weighted = 0, totalWeight = 0;
+    for (int i = 0; i < count; ++i) {
+        weighted += weights[i] * values[i];
+        totalWeight += weights[i];
+    }
+
+    QuietHistoryStats result;
+    result.score = weighted / std::max(1, totalWeight);
+    int deviation = 0;
+    for (int i = 0; i < count; ++i)
+        deviation += weights[i] * std::abs(values[i] - result.score);
+    result.disagreement = deviation / std::max(1, totalWeight);
+    return result;
+}
+
+static int combined_quiet_history(
+    const Thread& th, const Position& pos, int ply, Move m
+) {
+    return quiet_history_stats(th, pos, ply, m).score;
 }
 
 int MovePicker::quiet_score(Move m) const {
     int score = combined_quiet_history(th, pos, ply, m);
+
+    // Checks are forcing moves and should not be buried behind quiet history.
+    if (!inCheck && pos.gives_check(m))
+        score += 12000;
+
     if (mtype(m) == PROMO)
         score -= 20000;
     return score;
@@ -917,7 +944,10 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
         bool givesCheck = pos.gives_check(m);
         int newDepth = depth - 1;
         int r0 = LMR[std::min(depth, 63)][std::min(moveCount, 63)];
-        int histScore = quiet ? combined_quiet_history(*this, pos, ply, m) : 0;
+        const QuietHistoryStats historyStats = quiet
+            ? quiet_history_stats(*this, pos, ply, m)
+            : QuietHistoryStats{};
+        int histScore = historyStats.score;
 
         // Never prune legal evasions: a quiet or losing-looking move may be the only way out of check.
         if (!root && !inCheck && best > -TBWIN_IN_MAX && pos.has_nonpawn(us)) {
@@ -1014,6 +1044,11 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
                 r -= histScore / 4500;
                 if (histScore > 6000) r--;
                 else if (histScore < -5000) r++;
+
+                // Conflicting contexts mean the history estimate is uncertain.
+                // Protect uncertain moves from the most aggressive reductions.
+                if (historyStats.disagreement > 5000)
+                    r--;
 
                 // Increase reductions for genuinely late quiet moves.
                 // Tactical moves, checks, PV moves and TT moves retain protection.
