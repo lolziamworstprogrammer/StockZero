@@ -323,9 +323,12 @@ struct MovePicker {
     bool qs, inCheck;
     Move tt = 0, mcts = 0, cm = 0, ml[256], bad[256], given[4] = { 0, 0, 0, 0 };   // killer1, killer2, counter actually returned
     int sc[256];
+    bool givesCheckCache[256] = {};
+    bool checkKnown[256] = {};
+    bool lastGivesCheck = false;
 
     MovePicker(Thread& t, int p, Move ttMove, bool qsearch);
-    int quiet_score(Move m) const;
+    int quiet_score(Move m, bool& givesCheck) const;
     int capture_score(Move m) const;
     Move pick() {
         int bi = cur;
@@ -341,6 +344,8 @@ struct MovePicker {
         if (bi != cur) {
             std::swap(ml[cur], ml[bi]);
             std::swap(sc[cur], sc[bi]);
+            std::swap(givesCheckCache[cur], givesCheckCache[bi]);
+            std::swap(checkKnown[cur], checkKnown[bi]);
         }
 
         return ml[cur++];
@@ -462,11 +467,12 @@ static int combined_quiet_history(
     return quiet_history_stats(th, pos, ply, m).score;
 }
 
-int MovePicker::quiet_score(Move m) const {
+int MovePicker::quiet_score(Move m, bool& givesCheck) const {
     int score = combined_quiet_history(th, pos, ply, m);
 
-    // Checks are forcing moves and should not be buried behind quiet history.
-    if (!inCheck && pos.gives_check(m))
+    // Compute checking status once during ordering and reuse it when searched.
+    givesCheck = !inCheck && pos.gives_check(m);
+    if (givesCheck)
         score += 12000;
 
     if (mtype(m) == PROMO)
@@ -486,7 +492,7 @@ Move MovePicker::next(bool skipQuiets) {
     for (;;) switch (stage) {
     case TT:
         stage = inCheck ? EV_INIT : qs ? QC_INIT : CAP_INIT;
-        if (tt) return tt;
+        if (tt) { lastGivesCheck = pos.gives_check(tt); return tt; }
         break;
     case CAP_INIT:
         end = pos.gen(ml, GEN_CAPS); cur = 0;
@@ -497,6 +503,7 @@ Move MovePicker::next(bool skipQuiets) {
             Move m = pick();
             if (m == tt) continue;
             if (!pos.see_ge(m, 0)) { bad[nbad++] = m; continue; }
+            lastGivesCheck = pos.gives_check(m);
             return m;
         }
         stage = MCTS; break;
@@ -506,6 +513,7 @@ Move MovePicker::next(bool skipQuiets) {
             mcts != th.ss[ply].killers[0] && mcts != th.ss[ply].killers[1] &&
             !pos.is_capture(mcts) && mtype(mcts) != PROMO && pos.pseudo_legal(mcts)) {
             given[3] = mcts;
+            lastGivesCheck = pos.gives_check(mcts);
             return mcts;
         }
         break;
@@ -514,12 +522,12 @@ Move MovePicker::next(bool skipQuiets) {
         Move k = th.ss[ply].killers[idx];
         stage++;
         if (skipQuiets) break;
-        if (k && k != tt && (idx == 0 || k != th.ss[ply].killers[0]) && !pos.is_capture(k) && mtype(k) != PROMO && pos.pseudo_legal(k)) { given[idx] = k; return k; }
+        if (k && k != tt && (idx == 0 || k != th.ss[ply].killers[0]) && !pos.is_capture(k) && mtype(k) != PROMO && pos.pseudo_legal(k)) { given[idx] = k; lastGivesCheck = pos.gives_check(k); return k; }
         break;
     }
     case CM:
         stage = Q_INIT;
-        if (!skipQuiets && cm && cm != tt && cm != th.ss[ply].killers[0] && cm != th.ss[ply].killers[1] && !pos.is_capture(cm) && mtype(cm) != PROMO && pos.pseudo_legal(cm)) { given[2] = cm; return cm; }
+        if (!skipQuiets && cm && cm != tt && cm != th.ss[ply].killers[0] && cm != th.ss[ply].killers[1] && !pos.is_capture(cm) && mtype(cm) != PROMO && pos.pseudo_legal(cm)) { given[2] = cm; lastGivesCheck = pos.gives_check(cm); return cm; }
         break;
     case Q_INIT: {
         if (skipQuiets) { stage = BAD_CAP; break; }
@@ -535,38 +543,56 @@ Move MovePicker::next(bool skipQuiets) {
                 continue;
 
             ml[out] = m;
-            sc[out] = quiet_score(m);
+            bool givesCheck = false;
+            sc[out] = quiet_score(m, givesCheck);
+            givesCheckCache[out] = givesCheck;
+            checkKnown[out] = true;
             out++;
         }
         end = out;
         stage = QUIET; break;
     }
     case QUIET:
-        if (!skipQuiets && cur < end) return pick();
+        if (!skipQuiets && cur < end) {
+            Move m = pick();
+            lastGivesCheck = checkKnown[cur - 1] ? givesCheckCache[cur - 1] : pos.gives_check(m);
+            return m;
+        }
         stage = BAD_CAP; break;
     case BAD_CAP:
-        if (curBad < nbad) return bad[curBad++];
+        if (curBad < nbad) { Move m = bad[curBad++]; lastGivesCheck = pos.gives_check(m); return m; }
         stage = DONE; break;
     case EV_INIT:
         end = pos.gen(ml, GEN_ALL); cur = 0;
         for (int i = 0; i < end; i++) {
             Move m = ml[i];
 
-            if (pos.is_capture(m))
+            if (pos.is_capture(m)) {
                 sc[i] = 1000000 + capture_score(m);
-            else
-                sc[i] = quiet_score(m);
+                checkKnown[i] = false;
+            } else {
+                bool givesCheck = false;
+                sc[i] = quiet_score(m, givesCheck);
+                givesCheckCache[i] = givesCheck;
+                checkKnown[i] = true;
+            }
         }
         stage = EVASION; break;
     case EVASION:
-        while (cur < end) { Move m = pick(); if (m != tt) return m; }
+        while (cur < end) {
+            Move m = pick();
+            if (m != tt) {
+                lastGivesCheck = checkKnown[cur - 1] ? givesCheckCache[cur - 1] : pos.gives_check(m);
+                return m;
+            }
+        }
         stage = DONE; break;
     case QC_INIT:
         end = pos.gen(ml, GEN_CAPS); cur = 0;
         for (int i = 0; i < end; i++) sc[i] = capture_score(ml[i]);
         stage = QCAP; break;
     case QCAP:
-        while (cur < end) { Move m = pick(); if (m != tt) return m; }
+        while (cur < end) { Move m = pick(); if (m != tt) { lastGivesCheck = pos.gives_check(m); return m; } }
         stage = DONE; break;
     default: return 0;
     }
@@ -766,7 +792,7 @@ template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply, bool 
         moves++;
         if (inCheck) if (OptDebug) ++qsCheckEvasions;
         if (!inCheck && best > -TBWIN_IN_MAX) {
-            if (mtype(m) != PROMO && futBase + PieceValue[mtype(m) == EP ? PAWN : ptype(pos.board[mto(m)])] <= alpha && !pos.gives_check(m)) {
+            if (mtype(m) != PROMO && futBase + PieceValue[mtype(m) == EP ? PAWN : ptype(pos.board[mto(m)])] <= alpha && !mp.lastGivesCheck) {
                 if (OptDebug) ++qsDeltaPrunes;
                 best = std::max(best, std::min(futBase, alpha));
                 continue;
@@ -941,7 +967,7 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
         int f = mfrom(m), t = mto(m), pc = pos.board[f];
         bool capture = pos.board[t] || mtype(m) == EP, promo = mtype(m) == PROMO;
         bool quiet = !capture && !promo;
-        bool givesCheck = pos.gives_check(m);
+        bool givesCheck = root ? pos.gives_check(m) : mp.lastGivesCheck;
         int newDepth = depth - 1;
         int r0 = LMR[std::min(depth, 63)][std::min(moveCount, 63)];
         const QuietHistoryStats historyStats = quiet
