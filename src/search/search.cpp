@@ -194,12 +194,9 @@ static int choose_mcts_budget(
     double complexity,
     int maximum
 ) {
-    if (maximum <= 0) return 0;
+    if (maximum <= 0 || pos.in_check()) return 0;
     // Non-adaptive mode uses the configured fixed simulation budget.
     if (!OptAdaptiveMCTS) return maximum;
-
-    if (pos.in_check())
-        return 0;
 
     constexpr double MCTS_START = 0.25;
     constexpr double MCTS_FULL = 0.90;
