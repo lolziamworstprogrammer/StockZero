@@ -325,10 +325,15 @@ struct MovePicker {
     int sc[256];
     bool givesCheckCache[256] = {};
     bool checkKnown[256] = {};
+    int historyScoreCache[256] = {};
+    int historyDisagreementCache[256] = {};
+    bool historyKnown[256] = {};
     bool lastGivesCheck = false;
+    int lastHistoryScore = 0, lastHistoryDisagreement = 0;
+    bool lastHistoryKnown = false;
 
     MovePicker(Thread& t, int p, Move ttMove, bool qsearch);
-    int quiet_score(Move m, bool& givesCheck) const;
+    int quiet_score(Move m, bool& givesCheck, int& historyScore, int& historyDisagreement) const;
     int capture_score(Move m) const;
     Move pick() {
         int bi = cur;
@@ -346,6 +351,9 @@ struct MovePicker {
             std::swap(sc[cur], sc[bi]);
             std::swap(givesCheckCache[cur], givesCheckCache[bi]);
             std::swap(checkKnown[cur], checkKnown[bi]);
+            std::swap(historyScoreCache[cur], historyScoreCache[bi]);
+            std::swap(historyDisagreementCache[cur], historyDisagreementCache[bi]);
+            std::swap(historyKnown[cur], historyKnown[bi]);
         }
 
         return ml[cur++];
@@ -467,8 +475,11 @@ static int combined_quiet_history(
     return quiet_history_stats(th, pos, ply, m).score;
 }
 
-int MovePicker::quiet_score(Move m, bool& givesCheck) const {
-    int score = combined_quiet_history(th, pos, ply, m);
+int MovePicker::quiet_score(Move m, bool& givesCheck, int& historyScore, int& historyDisagreement) const {
+    const QuietHistoryStats history = quiet_history_stats(th, pos, ply, m);
+    historyScore = history.score;
+    historyDisagreement = history.disagreement;
+    int score = historyScore;
 
     // Compute checking status once during ordering and reuse it when searched.
     givesCheck = !inCheck && pos.gives_check(m);
@@ -544,9 +555,13 @@ Move MovePicker::next(bool skipQuiets) {
 
             ml[out] = m;
             bool givesCheck = false;
-            sc[out] = quiet_score(m, givesCheck);
+            int historyScore = 0, historyDisagreement = 0;
+            sc[out] = quiet_score(m, givesCheck, historyScore, historyDisagreement);
             givesCheckCache[out] = givesCheck;
             checkKnown[out] = true;
+            historyScoreCache[out] = historyScore;
+            historyDisagreementCache[out] = historyDisagreement;
+            historyKnown[out] = true;
             out++;
         }
         end = out;
@@ -556,6 +571,9 @@ Move MovePicker::next(bool skipQuiets) {
         if (!skipQuiets && cur < end) {
             Move m = pick();
             lastGivesCheck = checkKnown[cur - 1] ? givesCheckCache[cur - 1] : pos.gives_check(m);
+            lastHistoryKnown = historyKnown[cur - 1];
+            lastHistoryScore = historyScoreCache[cur - 1];
+            lastHistoryDisagreement = historyDisagreementCache[cur - 1];
             return m;
         }
         stage = BAD_CAP; break;
@@ -572,9 +590,13 @@ Move MovePicker::next(bool skipQuiets) {
                 checkKnown[i] = false;
             } else {
                 bool givesCheck = false;
-                sc[i] = quiet_score(m, givesCheck);
+                int historyScore = 0, historyDisagreement = 0;
+                sc[i] = quiet_score(m, givesCheck, historyScore, historyDisagreement);
                 givesCheckCache[i] = givesCheck;
                 checkKnown[i] = true;
+                historyScoreCache[i] = historyScore;
+                historyDisagreementCache[i] = historyDisagreement;
+                historyKnown[i] = true;
             }
         }
         stage = EVASION; break;
@@ -583,6 +605,9 @@ Move MovePicker::next(bool skipQuiets) {
             Move m = pick();
             if (m != tt) {
                 lastGivesCheck = checkKnown[cur - 1] ? givesCheckCache[cur - 1] : pos.gives_check(m);
+                lastHistoryKnown = historyKnown[cur - 1];
+                lastHistoryScore = historyScoreCache[cur - 1];
+                lastHistoryDisagreement = historyDisagreementCache[cur - 1];
                 return m;
             }
         }
@@ -970,9 +995,15 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
         bool givesCheck = root ? pos.gives_check(m) : mp.lastGivesCheck;
         int newDepth = depth - 1;
         int r0 = LMR[std::min(depth, 63)][std::min(moveCount, 63)];
-        const QuietHistoryStats historyStats = quiet
-            ? quiet_history_stats(*this, pos, ply, m)
-            : QuietHistoryStats{};
+        QuietHistoryStats historyStats{};
+        if (quiet) {
+            if (!root && mp.lastHistoryKnown) {
+                historyStats.score = mp.lastHistoryScore;
+                historyStats.disagreement = mp.lastHistoryDisagreement;
+            } else {
+                historyStats = quiet_history_stats(*this, pos, ply, m);
+            }
+        }
         int histScore = historyStats.score;
 
         // Never prune legal evasions: a quiet or losing-looking move may be the only way out of check.
