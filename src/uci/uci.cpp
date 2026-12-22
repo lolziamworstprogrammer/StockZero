@@ -27,8 +27,7 @@ void set_tune_params(const TuneParams& p) {
 }
 
 bool tune_insufficient_material() {
-    return !(RootPos.byType[PAWN] | RootPos.byType[ROOK] | RootPos.byType[QUEEN])
-        && popcount(RootPos.byType[KNIGHT] | RootPos.byType[BISHOP]) <= 1;
+    return RootPos.insufficient_material();
 }
 
 // Returns the SPSA '+' player's score: 1 win, 0.5 draw, 0 loss.
@@ -231,7 +230,15 @@ void load_nnue() {
             "test against) and recomputes from scratch every call, so it is much slower than the old net. Set "
             "AllowExperimentalNet to false to refuse these nets and fall back to material eval instead.");
     }
-    else printf("info string ERROR: could not load NNUE file '%s' (using material eval)\n", OptHash, OptThreads, OptLMROffset, OptLMRDivisor, OptRazorMargin, OptReverseFutilityMargin, OptProbCutMargin, OptFutilityBase, OptEvalFile.c_str());
+    else printf("info string ERROR: could not load NNUE file '%s' (using material eval)\n", OptEvalFile.c_str());
+    // A newly loaded legacy HalfKP net changes the feature weights. Rebuild
+    // every live Position accumulator before any subsequent search uses it.
+    auto refresh_position = [](Position& p) {
+        p.refresh(p.st[p.sp], WHITE);
+        p.refresh(p.st[p.sp], BLACK);
+    };
+    refresh_position(RootPos);
+    for (auto& thread : Threads) refresh_position(thread->pos);
     fflush(stdout);
 }
 
