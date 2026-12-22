@@ -1,0 +1,20 @@
+name: StockZero CI
+
+on:
+  push:
+    branches:
+      - real_main
+      - "audit/**"
+  pull_request:
+
+jobs:
+  build-and-regression:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: sudo apt-get update && sudo apt-get install -y build-essential python3
+      - name: Build
+        run: make clean && make engine CXX=g++ CXXFLAGS="-O2 -std=c++17 -pthread -DNDEBUG" LDFLAGS=""
+      - name: Regression tests
+        run: bash tests/regression.sh ./engine

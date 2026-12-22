@@ -203,7 +203,9 @@ static void mcts_expand(
         std::vector<std::pair<Move, float>> moves;
         std::vector<double> scores(rootMoves.size(), 0.0);
         std::vector<size_t> candidateOrder(rootMoves.size());
+        std::iota(candidateOrder.begin(), candidateOrder.end(), 0);
         for (size_t i = 0; i < rootMoves.size(); ++i) {
+            if (Stop.load(std::memory_order_relaxed) || (deadline && now_ms() >= deadline)) break;
             worker.pos.copy_from(pos);
             worker.pos.do_move(rootMoves[i].move);
             scores[i] = -(double)worker.pos.evaluate() * 100.0 / PAWN_CP;
@@ -444,7 +446,21 @@ void start_search() {
             RootMove rm; rm.move = ml[i]; rms.push_back(rm);
         }
     }
-    if (rms.empty()) { puts("info depth 0 score mate 0"); puts("bestmove 0000"); fflush(stdout); return; }
+    if (rms.empty()) {
+        // searchmoves may intentionally filter every legal move; that is not mate.
+        if (LIM.searchmoves.empty()) {
+            if (RootPos.in_check()) puts("info depth 0 score mate 0");
+            else puts("info depth 0 score cp 0");
+        }
+        puts("bestmove 0000"); fflush(stdout); return;
+    }
+    // Insufficient material is an automatic draw even at the root.
+    if (RootPos.insufficient_material()) {
+        puts("info depth 0 score cp 0");
+        printf("bestmove %s\n", move_str(rms.front().move).c_str());
+        fflush(stdout);
+        return;
+    }
 #ifdef USE_FATHOM
     if (TBLargestPieces && popcount(RootPos.occ()) <= TBLargestPieces && !RootPos.castling()) {
         unsigned res[TB_MAX_MOVES];
