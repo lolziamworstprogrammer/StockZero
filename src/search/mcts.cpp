@@ -203,6 +203,7 @@ static void mcts_expand(
         std::vector<std::pair<Move, float>> moves;
         std::vector<double> scores(rootMoves.size(), 0.0);
         std::vector<size_t> candidateOrder(rootMoves.size());
+        std::iota(candidateOrder.begin(), candidateOrder.end(), 0);
         for (size_t i = 0; i < rootMoves.size(); ++i) {
             if (Stop.load(std::memory_order_relaxed) || (deadline && now_ms() >= deadline)) break;
             worker.pos.copy_from(pos);
