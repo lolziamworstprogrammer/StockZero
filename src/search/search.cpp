@@ -1009,12 +1009,12 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
                 // Good history protects a move from LMP and relaxes its other
                 // pruning thresholds; poor history modestly tightens them.
                 const bool historyGood = histScore >= 3000;
-                const int lateMoveThreshold = (3 + depth * depth) / (2 - improving);
+                const int lateMoveThreshold = (2 + depth * depth) / (2 - improving);
                 if (!PV && moveCount >= lateMoveThreshold && !historyGood) {
                     if (OptDebug) ++diagLmpPrunes;
                     continue;
                 }
-                if (lmrDepth < 7 && histScore < -3000 * depth) {
+                if (lmrDepth < 7 && histScore < -2400 * depth) {
                     if (OptDebug) ++diagHistoryPrunes;
                     continue;
                 }
@@ -1028,7 +1028,7 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
                 }
 
                 const int historySee = std::clamp(histScore / 64, -80, 80);
-                const int seeThreshold = -30 * lmrDepth * lmrDepth - historySee;
+                const int seeThreshold = -20 * lmrDepth * lmrDepth - historySee;
                 if (!pos.see_ge(m, seeThreshold)) {
                     if (OptDebug) ++diagSeePrunes;
                     continue;
