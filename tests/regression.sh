@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ENGINE="\${1:-./engine}"
+ENGINE="${1:-./engine}"
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
 
