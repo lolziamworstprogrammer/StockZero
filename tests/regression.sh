@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ENGINE="${1:-./engine}"
+ENGINE="\${1:-./engine}"
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
 
@@ -23,9 +23,6 @@ grep -Fq 'bestmove 0000' "$tmp"
 # Bare kings are an automatic draw, but the engine must still return a legal move.
 printf 'position fen 8/8/8/8/8/8/4k3/7K w - - 0 1\ngo depth 1\nstop\nquit\n' | "$ENGINE" >"$tmp"
 grep -Fq 'info depth 0 score cp 0' "$tmp"
-grep -Eq '^bestmove [a-h][1-8][a-h][1-8][qrbn]?
-
-echo "StockZero regression checks passed."
- "$tmp"
+grep -Eq '^bestmove [a-h][1-8][a-h][1-8]' "$tmp"
 
 echo "StockZero regression checks passed."
