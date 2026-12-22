@@ -469,21 +469,16 @@ static QuietHistoryStats quiet_history_stats(
     return result;
 }
 
-static int combined_quiet_history(
-    const Thread& th, const Position& pos, int ply, Move m
-) {
-    return quiet_history_stats(th, pos, ply, m).score;
-}
-
 int MovePicker::quiet_score(Move m, bool& givesCheck, int& historyScore, int& historyDisagreement) const {
     const QuietHistoryStats history = quiet_history_stats(th, pos, ply, m);
     historyScore = history.score;
     historyDisagreement = history.disagreement;
     int score = historyScore;
 
-    // Compute checking status once during ordering and reuse it when searched.
-    givesCheck = !inCheck && pos.gives_check(m);
-    if (givesCheck)
+    // Cache checking status for search; only quiet ordering suppresses the
+    // bonus while the side is in check.
+    givesCheck = pos.gives_check(m);
+    if (!inCheck && givesCheck)
         score += 12000;
 
     if (mtype(m) == PROMO)
