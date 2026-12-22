@@ -325,6 +325,7 @@ struct MovePicker {
     int sc[256];
     bool useCont1 = false;
     bool useCont2 = false;
+    bool useCont4 = false;
 
     MovePicker(Thread& t, int p, Move ttMove, bool qsearch);
     int quiet_score(Move m) const;
@@ -371,6 +372,10 @@ MovePicker::MovePicker(Thread& t, int p, Move ttMove, bool qsearch) : th(t), pos
     useCont2 = ply >= 2 &&
         th.ss[ply - 2].cur &&
         th.ss[ply - 2].cur != NULLMV;
+
+    useCont4 = ply >= 4 &&
+        th.ss[ply - 4].cur &&
+        th.ss[ply - 4].cur != NULLMV;
 }
 int MovePicker::capture_score(Move m) const {
     int from = mfrom(m);
@@ -422,23 +427,38 @@ void update_correction_history(int side, U64 key, int bonus) {
             break;
     }
 }
+// Weighted, scale-stable history blend. Each available context contributes
+// according to its weight; dividing by the active weight sum keeps the score
+// on the same approximate scale at shallow and deep plies.
+static int combined_quiet_history(
+    const Thread& th, const Position& pos, int ply, Move m
+) {
+    const int from = mfrom(m), to = mto(m);
+    const int piece = pos.board[from];
+    int weighted = 4 * (int)th.hist[pos.side][from][to];
+    int weight = 4;
+
+    if (ply >= 1 && th.ss[ply - 1].cur && th.ss[ply - 1].cur != NULLMV) {
+        weighted += 3 * (int)th.ss[ply - 1].cont[piece][to];
+        weight += 3;
+    }
+    if (ply >= 2 && th.ss[ply - 2].cur && th.ss[ply - 2].cur != NULLMV) {
+        weighted += 2 * (int)th.ss[ply - 2].cont[piece][to];
+        weight += 2;
+    }
+    if (ply >= 4 && th.ss[ply - 4].cur && th.ss[ply - 4].cur != NULLMV) {
+        weighted += (int)th.ss[ply - 4].cont[piece][to];
+        weight += 1;
+    }
+
+    return weighted / weight;
+}
+
 int MovePicker::quiet_score(Move m) const {
-    int f = mfrom(m);
-    int t = mto(m);
-    int pc = pos.board[f];
-
-    int s = th.hist[pos.side][f][t];
-
-    if (useCont1)
-        s += 2 * th.ss[ply - 1].cont[pc][t];
-
-    if (useCont2)
-        s += th.ss[ply - 2].cont[pc][t];
-
+    int score = combined_quiet_history(th, pos, ply, m);
     if (mtype(m) == PROMO)
-        s -= 20000;
-
-    return s;
+        score -= 20000;
+    return score;
 }
 static bool has_legal_move(const Position& pos) {
     Move moves[256];
@@ -647,8 +667,10 @@ void update_capture_history(
 void Thread::update_stats(Move best, int depth, int ply, Move* quiets, int nq, Move* caps, int nc) {
     int us = pos.side, bonus = std::min(180 * depth - 100, 1600);
     auto updCont = [&](int pc, int to, int b) {
-        for (int k : {1, 2}) if (ply >= k && ss[ply - k].cur && ss[ply - k].cur != NULLMV) upd(ss[ply - k].cont[pc][to], b);
-        };
+        for (int k : {1, 2, 4})
+            if (ply >= k && ss[ply - k].cur && ss[ply - k].cur != NULLMV)
+                upd(ss[ply - k].cont[pc][to], b);
+    };
     bool isCapture = pos.is_capture(best);
 
     if (!isCapture && mtype(best) != PROMO) {
@@ -909,7 +931,7 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
         bool givesCheck = pos.gives_check(m);
         int newDepth = depth - 1;
         int r0 = LMR[std::min(depth, 63)][std::min(moveCount, 63)];
-        int histScore = quiet ? hist[us][f][t] + (ply >= 1 && ss[ply - 1].cur && ss[ply - 1].cur != NULLMV ? ss[ply - 1].cont[pc][t] : 0) : 0;
+        int histScore = quiet ? combined_quiet_history(*this, pos, ply, m) : 0;
 
         // Never prune legal evasions: a quiet or losing-looking move may be the only way out of check.
         if (!root && !inCheck && best > -TBWIN_IN_MAX && pos.has_nonpawn(us)) {
