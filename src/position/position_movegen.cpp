@@ -562,7 +562,6 @@ struct Position
 
     int evaluate() const {
         const StateInfo& s = st[sp];
-        const bool hasNNUE = NNUE::loaded || nnue16_is_loaded() || nnue_sf161_is_loaded();
         int v;
 
         if (NNUE::loaded)
@@ -574,13 +573,6 @@ struct Position
         else
             v = evaluate_handcrafted();
 
-        // Conservative 90/10 blend: NNUE remains the primary evaluator while
-        // HCE supplies a small, interpretable positional correction. Both use
-        // StockZero's PAWN_CP-based internal score units.
-        if (hasNNUE) {
-            const int hce = evaluate_handcrafted();
-            v = (v * 9 + hce) / 10;
-        }
 
         const int correction = correctionHistory[side][s.key & 16383].load(std::memory_order_relaxed);
         v += correction / 64;
