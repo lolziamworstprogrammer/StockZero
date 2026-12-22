@@ -457,7 +457,7 @@ void start_search() {
     // Insufficient material is an automatic draw even at the root.
     if (RootPos.insufficient_material()) {
         puts("info depth 0 score cp 0");
-        printf("bestmove %s\\n", move_str(rms.front().move).c_str());
+        printf("bestmove %s\n", move_str(rms.front().move).c_str());
         fflush(stdout);
         return;
     }
