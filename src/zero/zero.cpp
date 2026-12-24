@@ -12,6 +12,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <unordered_map>
 namespace z {
 struct M{int f=-1,t=-1,p=0;bool ep=false,cs=false;};
 std::string mt(M m){std::string s; s+=char('a'+m.f%8);s+=char('1'+m.f/8);s+=char('a'+m.t%8);s+=char('1'+m.t/8);if(m.p)s+=char(std::tolower(" pnbrqk"[m.p]));return s;}
@@ -36,12 +37,13 @@ struct B{
  std::vector<M>out;for(M m:v){B n=*this;n.play(m);if(!n.check(side))out.push_back(m);}return out;}
  bool fen(std::string s){std::istringstream in(s);std::string pl,t,c,e;if(!(in>>pl>>t>>c>>e>>half>>full))return false;a.fill(0);int r=7,f=0;for(char x:pl){if(x=='/'){r--;f=0;}else if(std::isdigit(x))f+=x-'0';else{std::string pcs=" pnbrqk";int q=pcs.find(char(std::tolower(x)));if(q<1||r<0||f>7)return false;a[r*8+f]=std::isupper(x)?q:-q;if(q==6)k[std::isupper(x)?0:1]=r*8+f;f++;}}side=t=="w"?0:1;cr=(c.find('K')!=std::string::npos?1:0)|(c.find('Q')!=std::string::npos?2:0)|(c.find('k')!=std::string::npos?4:0)|(c.find('q')!=std::string::npos?8:0);ep=e=="-"?-1:(e[1]-'1')*8+e[0]-'a';return true;}
  static B start(){B b;b.fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");return b;}
+ std::string key()const{std::string s;s.reserve(67);for(int p:a)s.push_back(char(p+6));s.push_back(char(side));s.push_back(char(cr));s.push_back(char(ep+1));return s;}
 };
 std::uint64_t perft(B b,int depth){if(depth==0)return 1;std::uint64_t n=0;for(M m:b.legal()){B x=b;x.play(m);n+=perft(x,depth-1);}return n;}
 void display(const B&b){for(int r=7;r>=0;r--){std::cout<<r+1<<" ";for(int f=0;f<8;f++){int p=b.a[r*8+f];char ch=p? " pnbrqk"[std::abs(p)]:'.';if(p<0)ch=char(std::toupper(ch));std::cout<<ch<<" ";}std::cout<<"\n";}std::cout<<"  a b c d e f g h\n";std::cout<<"Side: "<<(b.side?"black":"white")<<"  Castling: ";if(!b.cr)std::cout<<"-";else{if(b.cr&1)std::cout<<"K";if(b.cr&2)std::cout<<"Q";if(b.cr&4)std::cout<<"k";if(b.cr&8)std::cout<<"q";}std::cout<<"  EP: "<<(b.ep<0?"-":std::string(1,char('a'+b.ep%8))+char('1'+b.ep/8))<<"\n";}
 struct Net{std::array<double,4096>p{};std::array<double,768>v{};double bias=0;Net(){v.fill(.0001);}double val(const B&b)const{double x=bias,material=0;static constexpr double piece[7]={0,1.0,3.2,3.3,5.0,9.0,0};double perspective=b.side?-1.0:1.0;for(int s=0;s<64;s++)if(b.a[s]){int p=std::abs(b.a[s]);double sign=b.a[s]>0?1.0:-1.0;material+=sign*piece[p];x+=v[((b.a[s]>0?0:6)+p-1)*64+s]*perspective;}return std::tanh(x+perspective*material/20.0);}double logit(M m)const{return p[m.f*64+m.t];}bool load(std::string f){std::ifstream i(f,std::ios::binary);char h[8];if(!i.read(h,8)||std::string(h,7)!="ZERONN1")return false;i.read((char*)p.data(),sizeof(p));i.read((char*)v.data(),sizeof(v));i.read((char*)&bias,sizeof(bias));return bool(i);}void save(std::string f){std::ofstream o(f,std::ios::binary);o.write("ZERONN1",8);o.write((char*)p.data(),sizeof(p));o.write((char*)v.data(),sizeof(v));o.write((char*)&bias,sizeof(bias));}};
 struct N{int visits=0;double sum=0;std::vector<M>moves;std::vector<double>prior;std::vector<int>ev;std::vector<double>es;std::vector<std::unique_ptr<N>>child;bool expanded=false;};
-struct Search{Net&net;int sims;std::mt19937 rng{0x5A17u};double visit(B b,N&n){if(!n.expanded){n.moves=b.legal();n.expanded=true;if(n.moves.empty())return b.check(b.side)?-1:0;double mx=-1e9;for(M m:n.moves)mx=std::max(mx,net.logit(m));double z=0;for(M m:n.moves){double x=std::exp(net.logit(m)-mx);n.prior.push_back(x);z+=x;}for(double&x:n.prior)x/=z;n.ev.resize(n.moves.size());n.es.resize(n.moves.size());n.child.resize(n.moves.size());return net.val(b);}
+struct Search{Net&net;int sims;std::mt19937 rng{0x5A17u};double visit(B b,N&n){if(!n.expanded){n.moves=b.legal();n.expanded=true;if(n.moves.empty())return b.check(b.side)?-1:0;double mx=-1e9;for(M m:n.moves)mx=std::max(mx,net.logit(m));double z=0;for(M m:n.moves){double x=std::exp(net.logit(m)-mx);n.prior.push_back(x);z+=x;}for(double&x:n.prior)x/=z;n.ev.resize(n.moves.size());n.es.resize(n.moves.size());n.child.resize(n.moves.size());double value=net.val(b);n.visits++;n.sum+=value;return value;}
  if(n.moves.empty())return b.check(b.side)?-1:0;int bi=0;double best=-1e99;std::uniform_int_distribution<int>coin(0,1);for(int i=0;i<(int)n.moves.size();i++){double q=n.ev[i]?n.es[i]/n.ev[i]:n.sum/(n.visits+1.0)-.2;double u=1.5*n.prior[i]*std::sqrt(n.visits+1.0)/(1+n.ev[i]);double score=q+u;if(score>best+1e-12){best=score;bi=i;}else if(std::abs(score-best)<=1e-12&&coin(rng))bi=i;}
  B next=b;next.play(n.moves[bi]);if(!n.child[bi])n.child[bi]=std::make_unique<N>();double v=-visit(next,*n.child[bi]);n.ev[bi]++;n.es[bi]+=v;n.visits++;n.sum+=v;return v;}
  void run(B b,N&root){for(int i=0;i<sims;i++)visit(b,root);}};
@@ -68,7 +70,9 @@ void print_root_stats(const N&root,int limit=12){
 M parse(B&b,std::string s){if(s.size()<4)return {};int f=(s[1]-'1')*8+s[0]-'a',t=(s[3]-'1')*8+s[2]-'a',p=0;if(s.size()>4){char c=std::tolower(s[4]);p=c=='n'?2:c=='b'?3:c=='r'?4:c=='q'?5:0;}for(M m:b.legal())if(m.f==f&&m.t==t&&(!p||p==m.p))return m;return {};}
 std::string choose(B b,Net&net,int sims){N root;Search s{net,sims};s.run(b,root);if(root.moves.empty())return "0000";int bi=0;for(int i=1;i<(int)root.moves.size();i++)if(root.ev[i]>root.ev[bi])bi=i;return mt(root.moves[bi]);}
 struct Rec{B b;std::vector<M>m;std::vector<double>t;double y;};
-void train(Net&n,const std::vector<Rec>&d){for(int ep=0;ep<3;ep++)for(auto&r:d){if(r.m.empty())continue;double mx=-1e9;for(M m:r.m)mx=std::max(mx,n.logit(m));double sum=0;std::vector<double>pr;for(M m:r.m){pr.push_back(std::exp(n.logit(m)-mx));sum+=pr.back();}for(double&x:pr)x/=sum;for(int i=0;i<(int)r.m.size();i++)n.p[r.m[i].f*64+r.m[i].t]-=.002*(pr[i]-r.t[i]);double e=(n.val(r.b)-r.y)*.002;for(int s=0;s<64;s++)if(r.b.a[s])n.v[((r.b.a[s]>0?0:6)+std::abs(r.b.a[s])-1)*64+s]-=e*(r.b.side?-1:1)*(1-n.val(r.b)*n.val(r.b));n.bias-=e;}}
+struct TrainStats{double policy_loss=0,value_loss=0,entropy=0;std::size_t samples=0;};
+TrainStats train(Net&n,const std::vector<Rec>&d){TrainStats stats;for(int ep=0;ep<3;ep++)for(auto&r:d){if(r.m.empty())continue;double mx=-1e9;for(M m:r.m)mx=std::max(mx,n.logit(m));double sum=0;std::vector<double>pr;for(M m:r.m){pr.push_back(std::exp(n.logit(m)-mx));sum+=pr.back();}for(double&x:pr)x/=sum;for(int i=0;i<(int)r.m.size();i++){stats.policy_loss-=r.t[i]*std::log(std::max(pr[i],1e-12));if(pr[i]>0)stats.entropy-=pr[i]*std::log(pr[i]);}double value=n.val(r.b),error=value-r.y;stats.value_loss+=error*error;stats.samples++;for(int i=0;i<(int)r.m.size();i++)n.p[r.m[i].f*64+r.m[i].t]-=.002*(pr[i]-r.t[i]);double e=error*.002;double deriv=1-value*value;for(int s=0;s<64;s++)if(r.b.a[s])n.v[((r.b.a[s]>0?0:6)+std::abs(r.b.a[s])-1)*64+s]-=e*deriv*(r.b.side?-1:1);n.bias-=e*deriv;}if(stats.samples){stats.policy_loss/=stats.samples;stats.value_loss/=stats.samples;stats.entropy/=stats.samples;}return stats;}
+int sample_move(const N&root,int ply,std::mt19937&rng){double temperature=ply<20?1.0:0.25;std::vector<double>w(root.moves.size());double total=0;for(int i=0;i<(int)w.size();i++){double base=root.ev[i]>0?double(root.ev[i]):root.prior[i];w[i]=std::pow(std::max(base,1e-12),1.0/temperature);total+=w[i];}if(total<=0)return 0;std::discrete_distribution<int>pick(w.begin(),w.end());return pick(rng);}
 int selfplay(Net&n,int games,int sims,int threads){
  const int workers=std::max(1,std::min(threads,games));
  const size_t replayLimit=50000,trainBatch=2048;
@@ -82,19 +86,18 @@ int selfplay(Net&n,int games,int sims,int threads){
   std::vector<std::thread>pool;pool.reserve(wave);
   for(int w=0;w<wave;w++)pool.emplace_back([&,w]{
    std::mt19937 gameRng(0x5A170000u+static_cast<unsigned>(completed+w));
-   B b=B::start();auto&game=results[w];
+   B b=B::start();auto&game=results[w];std::vector<std::string>history{b.key()};double outcome=0;bool draw=false,finished=false;
    for(int ply=0;ply<120;ply++){
     N root;Search search{n,sims};search.rng.seed(gameRng());search.run(b,root);
-    if(root.moves.empty())break;
+    if(root.moves.empty()){if(b.check(b.side))outcome=b.side==0?-1.0:1.0;else draw=true;finished=true;break;}
     Rec rec;rec.b=b;rec.m=root.moves;rec.t.resize(rec.m.size());double sum=0;
     for(int i=0;i<(int)rec.m.size();i++){rec.t[i]=root.ev[i];sum+=rec.t[i];}
     if(!sum){rec.t[0]=1.0;sum=1.0;}for(double&x:rec.t)x/=sum;
-    int best=0;for(int i=1;i<(int)rec.m.size();i++)if(root.ev[i]>root.ev[best])best=i;
-    b.play(rec.m[best]);game.push_back(std::move(rec));plies[w]++;
-    if(b.half>=100)break;
+    int best=sample_move(root,ply,gameRng);
+    b.play(rec.m[best]);game.push_back(std::move(rec));plies[w]++;history.push_back(b.key());
+    if(std::count(history.begin(),history.end(),history.back())>=3||b.half>=100){draw=true;finished=true;break;}
    }
-   double outcome=0;auto legalMoves=b.legal();
-   if(legalMoves.empty()&&b.check(b.side))outcome=b.side==0?-1.0:1.0;
+   if(!finished)draw=true;if(draw)outcome=0;
    for(auto&rec:game)rec.y=rec.b.side==0?outcome:-outcome;
   });
   for(auto&t:pool)t.join();
@@ -104,13 +107,13 @@ int selfplay(Net&n,int games,int sims,int threads){
   else if(replay.size()+fresh.size()>replayLimit)replay.erase(replay.begin(),replay.begin()+(replay.size()+fresh.size()-replayLimit));
   for(auto&rec:fresh)replay.push_back(std::move(rec));
   std::vector<Rec>batch=replay;std::shuffle(batch.begin(),batch.end(),rng);if(batch.size()>trainBatch)batch.resize(trainBatch);
-  train(n,batch);n.save("zero.nn");
+  TrainStats ts=train(n,batch);n.save("zero.nn");
   completed+=wave;
   double elapsed=std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count();
   double gps=elapsed>0?completed/elapsed:0,pps=elapsed>0?totalPositions/elapsed:0,sps=elapsed>0?totalSimulations/elapsed:0;
   std::cout<<"selfplay "<<completed<<"/"<<games<<" workers "<<workers
            <<" fresh_positions "<<fresh.size()<<" replay "<<replay.size()
-           <<" train_batch "<<batch.size()<<" games_per_sec "<<gps
+           <<" train_batch "<<batch.size()<<" policy_loss "<<ts.policy_loss<<" value_loss "<<ts.value_loss<<" policy_entropy "<<ts.entropy<<" games_per_sec "<<gps
            <<" positions_per_sec "<<pps<<" simulations_per_sec "<<sps
            <<" elapsed_sec "<<elapsed<<std::endl;
  }
