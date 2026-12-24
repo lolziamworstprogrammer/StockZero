@@ -1,5 +1,7 @@
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cctype>
 #include <fstream>
@@ -8,6 +10,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 namespace z {
 struct M{int f=-1,t=-1,p=0;bool ep=false,cs=false;};
@@ -47,7 +50,53 @@ M parse(B&b,std::string s){if(s.size()<4)return {};int f=(s[1]-'1')*8+s[0]-'a',t
 std::string choose(B b,Net&net,int sims){N root;Search s{net,sims};s.run(b,root);if(root.moves.empty())return "0000";int bi=0;for(int i=1;i<(int)root.moves.size();i++)if(root.ev[i]>root.ev[bi])bi=i;return mt(root.moves[bi]);}
 struct Rec{B b;std::vector<M>m;std::vector<double>t;double y;};
 void train(Net&n,const std::vector<Rec>&d){for(int ep=0;ep<3;ep++)for(auto&r:d){if(r.m.empty())continue;double mx=-1e9;for(M m:r.m)mx=std::max(mx,n.logit(m));double sum=0;std::vector<double>pr;for(M m:r.m){pr.push_back(std::exp(n.logit(m)-mx));sum+=pr.back();}for(double&x:pr)x/=sum;for(int i=0;i<(int)r.m.size();i++)n.p[r.m[i].f*64+r.m[i].t]-=.002*(pr[i]-r.t[i]);double e=(n.val(r.b)-r.y)*.002;for(int s=0;s<64;s++)if(r.b.a[s])n.v[((r.b.a[s]>0?0:6)+std::abs(r.b.a[s])-1)*64+s]-=e*(r.b.side?-1:1)*(1-n.val(r.b)*n.val(r.b));n.bias-=e;}}
-int selfplay(Net&n,int games,int sims){std::mt19937 rng(7);std::vector<Rec>all;for(int g=0;g<games;g++){B b=B::start();std::vector<Rec>game;for(int ply=0;ply<120;ply++){N root;Search s{n,sims};s.run(b,root);if(root.moves.empty())break;Rec r;r.b=b;r.m=root.moves;r.t.resize(r.m.size());double sum=0;for(int i=0;i<(int)r.m.size();i++){r.t[i]=root.ev[i];sum+=r.t[i];}if(!sum){r.t[0]=sum=1;}for(double&x:r.t)x/=sum;int best=0;for(int i=1;i<(int)r.m.size();i++)if(root.ev[i]>root.ev[best])best=i;b.play(r.m[best]);game.push_back(std::move(r));if(b.half>=100)break;}double outcome=0;auto lm=b.legal();if(lm.empty()&&b.check(b.side))outcome=b.side==0?-1:1;for(auto&r:game){r.y=r.b.side==0?outcome:-outcome;all.push_back(std::move(r));}std::cout<<"selfplay "<<g+1<<"/"<<games<<"\n";}train(n,all);n.save("zero.nn");return (int)all.size();}
+int selfplay(Net&n,int games,int sims,int threads){
+ const int workers=std::max(1,std::min(threads,games));
+ const size_t replayLimit=50000,trainBatch=2048;
+ std::vector<Rec>replay;replay.reserve(replayLimit);
+ std::mt19937 rng(7);int completed=0;std::uint64_t totalPositions=0,totalSimulations=0;
+ auto started=std::chrono::steady_clock::now();
+ while(completed<games){
+  int wave=std::min(workers,games-completed);
+  std::vector<std::vector<Rec>>results(wave);
+  std::vector<std::uint64_t>plies(wave,0);
+  std::vector<std::thread>pool;pool.reserve(wave);
+  for(int w=0;w<wave;w++)pool.emplace_back([&,w]{
+   std::mt19937 gameRng(0x5A170000u+static_cast<unsigned>(completed+w));
+   B b=B::start();auto&game=results[w];
+   for(int ply=0;ply<120;ply++){
+    N root;Search search{n,sims};search.rng.seed(gameRng());search.run(b,root);
+    if(root.moves.empty())break;
+    Rec rec;rec.b=b;rec.m=root.moves;rec.t.resize(rec.m.size());double sum=0;
+    for(int i=0;i<(int)rec.m.size();i++){rec.t[i]=root.ev[i];sum+=rec.t[i];}
+    if(!sum){rec.t[0]=1.0;sum=1.0;}for(double&x:rec.t)x/=sum;
+    int best=0;for(int i=1;i<(int)rec.m.size();i++)if(root.ev[i]>root.ev[best])best=i;
+    b.play(rec.m[best]);game.push_back(std::move(rec));plies[w]++;
+    if(b.half>=100)break;
+   }
+   double outcome=0;auto legalMoves=b.legal();
+   if(legalMoves.empty()&&b.check(b.side))outcome=b.side==0?-1.0:1.0;
+   for(auto&rec:game)rec.y=rec.b.side==0?outcome:-outcome;
+  });
+  for(auto&t:pool)t.join();
+  std::vector<Rec>fresh;
+  for(int w=0;w<wave;w++){totalPositions+=results[w].size();totalSimulations+=plies[w]*static_cast<std::uint64_t>(sims);for(auto&rec:results[w])fresh.push_back(std::move(rec));}
+  if(fresh.size()>=replayLimit)replay.clear();
+  else if(replay.size()+fresh.size()>replayLimit)replay.erase(replay.begin(),replay.begin()+(replay.size()+fresh.size()-replayLimit));
+  for(auto&rec:fresh)replay.push_back(std::move(rec));
+  std::vector<Rec>batch=replay;std::shuffle(batch.begin(),batch.end(),rng);if(batch.size()>trainBatch)batch.resize(trainBatch);
+  train(n,batch);n.save("zero.nn");
+  completed+=wave;
+  double elapsed=std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count();
+  double gps=elapsed>0?completed/elapsed:0,pps=elapsed>0?totalPositions/elapsed:0,sps=elapsed>0?totalSimulations/elapsed:0;
+  std::cout<<"selfplay "<<completed<<"/"<<games<<" workers "<<workers
+           <<" fresh_positions "<<fresh.size()<<" replay "<<replay.size()
+           <<" train_batch "<<batch.size()<<" games_per_sec "<<gps
+           <<" positions_per_sec "<<pps<<" simulations_per_sec "<<sps
+           <<" elapsed_sec "<<elapsed<<std::endl;
+ }
+ return static_cast<int>(totalPositions);
 }
-int main(int argc,char**argv){using namespace z;if(argc>1&&std::string(argv[1])=="--perft"){int d=argc>2?std::atoi(argv[2]):3;std::cout<<perft(B::start(),d)<<"\n";return 0;}Net net;net.load("zero.nn");if(argc>1&&std::string(argv[1])=="--selfplay"){int g=argc>2?std::atoi(argv[2]):4,s=argc>3?std::atoi(argv[3]):64;std::cout<<"trained positions "<<selfplay(net,std::max(1,g),std::max(8,s))<<"\n";return 0;}
+}
+int main(int argc,char**argv){using namespace z;if(argc>1&&std::string(argv[1])=="--perft"){int d=argc>2?std::atoi(argv[2]):3;std::cout<<perft(B::start(),d)<<"\n";return 0;}Net net;net.load("zero.nn");if(argc>1&&std::string(argv[1])=="--selfplay"){int g=argc>2?std::atoi(argv[2]):4,s=argc>3?std::atoi(argv[3]):64,t=argc>4?std::atoi(argv[4]):std::max(1,(int)std::thread::hardware_concurrency()/2);std::cout<<"trained positions "<<selfplay(net,std::max(1,g),std::max(8,s),std::max(1,t))<<"\n";return 0;}
  B b=B::start();std::string line,t;int sims=160;while(std::getline(std::cin,line)){std::istringstream in(line);in>>t;if(t=="uci")std::cout<<"id name Zero Independent PUCT 0.1\nid author StockZero\noption name Simulations type spin default 160 min 1 max 100000\noption name ModelFile type string default zero.nn\nuciok\n";else if(t=="isready")std::cout<<"readyok\n";else if(t=="quit")break;else if(t=="ucinewgame")b=B::start();else if(t=="setoption"){std::string w,name,val;in>>w;while(in>>w&&w!="value")name+=(name.empty()?"":" ")+w;in>>val;if(name=="Simulations")sims=std::max(1,std::atoi(val.c_str()));if(name=="ModelFile")net.load(val);}else if(t=="position"){std::string kind;in>>kind;if(kind=="startpos")b=B::start();else if(kind=="fen"){std::string f,w;for(int i=0;i<6&&in>>w;i++){if(i)f+=' ';f+=w;}b.fen(f);}std::string moves;if(in>>moves&&moves=="moves"){while(in>>moves){M m=parse(b,moves);if(m.f>=0)b.play(m);}}}else if(t=="d"){display(b);}else if(t=="go"){std::string w;int requestedDepth=0;while(in>>w)if(w=="movetime"){int ms;in>>ms;sims=std::max(8,ms*2);}else if(w=="depth"){in>>requestedDepth;sims=std::max(8,requestedDepth*32);}N root;Search search{net,sims};int reported=0;auto report=[&](int done){if(root.moves.empty())return;int bi=0;for(int j=1;j<(int)root.moves.size();j++)if(root.ev[j]>root.ev[bi])bi=j;double value=root.visits?root.sum/root.visits:0.0;int cp=(int)std::lround(value*1000.0);auto pv=principal_variation(b,root,bi);std::cout<<"info nodes "<<done<<" score cp "<<cp;if(!pv.empty()){std::cout<<" pv";for(M m:pv)std::cout<<" "<<mt(m);}std::cout<<std::endl;std::cout<<"info string PUCT simulation milestone "<<done<<std::endl;};for(int i=1;i<=sims;i++){search.visit(b,root);if(i%32==0){report(i);reported=i;}}if(reported<sims)report(sims);if(root.moves.empty()){std::cout<<"bestmove 0000"<<std::endl;continue;}int bi=0;for(int i=1;i<(int)root.moves.size();i++)if(root.ev[i]>root.ev[bi])bi=i;std::cout<<"info string PUCT simulations "<<sims<<"\n";if(requestedDepth)std::cout<<"info string requested depth "<<requestedDepth<<" mapped to "<<sims<<" PUCT simulations\n";std::cout<<"bestmove "<<mt(root.moves[bi])<<"\n";}}return 0;}
