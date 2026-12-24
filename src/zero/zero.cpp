@@ -152,7 +152,22 @@ int selfplay(Net&n,int games,int sims,int threads,const std::string& exportPath=
   for(auto&t:pool)t.join();for(double result:outcomes){if(result==0.0)drawGames++;else decisiveGames++;}
   std::vector<Rec>fresh;
   for(int w=0;w<wave;w++){totalPositions+=results[w].size();totalSimulations+=plies[w]*static_cast<std::uint64_t>(sims);for(auto&rec:results[w])fresh.push_back(std::move(rec));}
-  if(!exportPath.empty()){std::ofstream out(exportPath,std::ios::app);if(!out){std::cerr<<"Cannot append self-play dataset: "<<exportPath<<std::endl;return static_cast<int>(totalPositions);}out<<std::setprecision(9);for(const auto&rec:fresh){out<<"{\\"board\\":[";for(int i=0;i<64;i++){if(i)out<<",";out<<rec.b.a[i];}out<<"],\\"side\\":"<<rec.b.side<<",\\"material\\":"<<n.material(rec.b)<<",\\"moves\\":[";for(std::size_t i=0;i<rec.m.size();i++){if(i)out<<",";out<<(rec.m[i].f*64+rec.m[i].t);}out<<"],\\"policy\\":[";for(std::size_t i=0;i<rec.t.size();i++){if(i)out<<",";out<<rec.t[i];}out<<"],\\"value\\":"<<rec.y<<"}\\n";}}
+  if(!exportPath.empty()){
+   std::ofstream out(exportPath,std::ios::app);
+   if(!out){std::cerr<<"Cannot append self-play dataset: "<<exportPath<<std::endl;return static_cast<int>(totalPositions);}
+   out<<std::setprecision(9);
+   for(const auto&rec:fresh){
+    out<<'{'<<char(34)<<"board"<<char(34)<<":[";
+    for(int i=0;i<64;i++){if(i)out<<",";out<<rec.b.a[i];}
+    out<<"],"<<char(34)<<"side"<<char(34)<<":"<<rec.b.side
+       <<","<<char(34)<<"material"<<char(34)<<":"<<n.material(rec.b)
+       <<","<<char(34)<<"moves"<<char(34)<<":[";
+    for(std::size_t i=0;i<rec.m.size();i++){if(i)out<<",";out<<(rec.m[i].f*64+rec.m[i].t);}
+    out<<"],"<<char(34)<<"policy"<<char(34)<<":[";
+    for(std::size_t i=0;i<rec.t.size();i++){if(i)out<<",";out<<rec.t[i];}
+    out<<"],"<<char(34)<<"value"<<char(34)<<":"<<rec.y<<"}"<<'\n';
+   }
+  }
   if(fresh.size()>=replayLimit)replay.clear();
   else if(replay.size()+fresh.size()>replayLimit)replay.erase(replay.begin(),replay.begin()+(replay.size()+fresh.size()-replayLimit));
   for(auto&rec:fresh)replay.push_back(std::move(rec));
