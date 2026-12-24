@@ -158,3 +158,39 @@ existing small native network for inference and self-play generation. A
 matching dependency-free C++ ResNet inference loader and checkpoint exporter
 must be added and tested before `zero-resnet.pth` can drive PUCT search.
 Stock remains a separate Alpha-Beta engine.
+
+
+## Zero protobuf/gzip checkpoints
+
+Zero now has its own protobuf schema at `zero_checkpoint.proto` and a
+converter at `zero_checkpoint.py`. The resulting `.pb.gz` stores every
+ResNet state-dict tensor as a named tensor with dtype, shape, and raw bytes,
+plus architecture metadata and the training step. Gzip compression is applied
+to the serialized protobuf.
+
+Install the added protobuf dependency with the other Python requirements:
+
+```bat
+python -m pip install -r src/zero/pytorch/requirements.txt
+```
+
+Export a trained ResNet checkpoint:
+
+```bat
+python src/zero/pytorch/zero_checkpoint.py export zero-resnet.pth --output zero-resnet.pb.gz
+```
+
+Import it back into a PyTorch inference checkpoint:
+
+```bat
+python src/zero/pytorch/zero_checkpoint.py import zero-resnet.pb.gz --output zero-resnet-imported.pth
+```
+
+The imported file contains model weights and training-step metadata; it does
+not recreate AdamW optimizer state. Keep the original `.pth` when training
+will be resumed.
+
+**Compatibility:** `zero-resnet.pb.gz` is Zero's own protobuf format. It is
+not a Leela Chess Zero network file and cannot be loaded by Lc0. The C++ engine
+does not yet load this ResNet checkpoint; native C++ ResNet inference remains
+the next integration task.
