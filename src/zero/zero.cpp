@@ -137,8 +137,8 @@ int selfplay(Net&n,int games,int sims,int threads){
 int main(int argc,char**argv){using namespace z;if(argc>1&&std::string(argv[1])=="--perft"){int d=argc>2?std::atoi(argv[2]):3;std::cout<<perft(B::start(),d)<<"\n";return 0;}Net net;bool modelLoaded=net.load("zero.nn");if(argc>1&&std::string(argv[1])=="--selfplay"){std::cerr<<"Zero checkpoint: "<<(modelLoaded?"loaded zero.nn":"fresh initialization (no valid zero.nn)")<<"\n";int g=argc>2?std::atoi(argv[2]):4,s=argc>3?std::atoi(argv[3]):64,t=argc>4?std::atoi(argv[4]):std::max(1,(int)std::thread::hardware_concurrency()/2);std::cout<<"trained positions "<<selfplay(net,std::max(1,g),std::max(8,s),std::max(1,t))<<"\n";return 0;}
  B b=B::start();std::string line,t;int sims=160;while(std::getline(std::cin,line)){
  std::istringstream in(line);in>>t;
- if(t=="uci")std::cout<<"id name Zero Independent PUCT 0.1\\nid author StockZero\\noption name Simulations type spin default 160 min 1 max 100000\\noption name ModelFile type string default zero.nn\\nuciok\\n";
- else if(t=="isready")std::cout<<"readyok\\n";
+ if(t=="uci")std::cout<<"id name Zero Independent PUCT 0.1\nid author StockZero\noption name Simulations type spin default 160 min 1 max 100000\noption name ModelFile type string default zero.nn\nuciok\n";
+ else if(t=="isready")std::cout<<"readyok\n";
  else if(t=="quit")break;
  else if(t=="ucinewgame")b=B::start();
  else if(t=="setoption"){std::string w,name,val;in>>w;while(in>>w&&w!="value")name+=(name.empty()?"":" ")+w;in>>val;if(name=="Simulations")sims=std::max(1,std::atoi(val.c_str()));if(name=="ModelFile")net.load(val);}
@@ -172,7 +172,7 @@ int main(int argc,char**argv){using namespace z;if(argc>1&&std::string(argv[1])=
    }
   }
   if(!timed&&requestedDepth>0)targetSims=std::max(8,requestedDepth*32);
-  if(timed)std::cout<<"info string Zero time budget "<<budgetMs<<" ms\\n";
+  if(timed)std::cout<<"info string Zero time budget "<<budgetMs<<" ms\n";
   N root;Search search{net,targetSims};int reported=0;
   auto report=[&](int done){if(root.moves.empty())return;int bi=0;for(int j=1;j<(int)root.moves.size();j++)if(root.ev[j]>root.ev[bi])bi=j;double value=root.visits?root.sum/root.visits:0.0;int cp=(int)std::lround(value*1000.0);auto pv=principal_variation(b,root,bi);std::cout<<"info nodes "<<done<<" score cp "<<cp;if(!pv.empty()){std::cout<<" pv";for(M m:pv)std::cout<<" "<<mt(m);}std::cout<<std::endl;std::cout<<"info string PUCT simulation milestone "<<done<<std::endl;};
   auto started=std::chrono::steady_clock::now();
@@ -186,8 +186,8 @@ int main(int argc,char**argv){using namespace z;if(argc>1&&std::string(argv[1])=
   if(root.moves.empty()){std::cout<<"bestmove 0000"<<std::endl;continue;}
   int bi=0;for(int i=1;i<(int)root.moves.size();i++)if(root.ev[i]>root.ev[bi])bi=i;
   print_root_stats(root,12);
-  std::cout<<"info string PUCT simulations "<<done<<"\\n";
-  if(requestedDepth>0&&!timed)std::cout<<"info string requested depth "<<requestedDepth<<" mapped to "<<done<<" PUCT simulations\\n";
-  std::cout<<"bestmove "<<mt(root.moves[bi])<<"\\n";
+  std::cout<<"info string PUCT simulations "<<done<<"\n";
+  if(requestedDepth>0&&!timed)std::cout<<"info string requested depth "<<requestedDepth<<" mapped to "<<done<<" PUCT simulations\n";
+  std::cout<<"bestmove "<<mt(root.moves[bi])<<"\n";
  }
  }return 0;}
