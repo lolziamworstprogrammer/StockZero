@@ -87,3 +87,46 @@ The value output is used as the side-to-move evaluation.
 The ONNX build is opt-in via `ZERO_USE_ONNX`; normal Zero builds do not require
 ONNX Runtime. This path is inference only. Self-play training still uses the
 existing native C++ trainer until the PyTorch data/training pipeline is added.
+
+## Self-play training workflow
+
+Build the native Zero engine, then generate training examples. The exporter
+appends JSONL records, so use a new filename for a fresh dataset or deliberately
+reuse a file to accumulate more games:
+
+```bash
+./zero --selfplay-export 100 128 8 zero-selfplay.jsonl
+```
+
+On Windows, use the equivalent executable name:
+
+```bat
+zero.exe --selfplay-export 100 128 8 zero-selfplay.jsonl
+```
+
+Arguments are games, simulations per move, worker threads, and output JSONL.
+Self-play currently also runs the legacy native trainer and updates `zero.nn`;
+the JSONL is the separate dataset for PyTorch training.
+
+Install dependencies, then train/resume the PyTorch checkpoint:
+
+```bash
+python -m pip install -r src/zero/pytorch/requirements.txt
+python src/zero/pytorch/zero_torch.py train zero-selfplay.jsonl --output zero.pth --epochs 5 --batch-size 128
+```
+
+Training uses legal-move-masked policy cross-entropy over the recorded PUCT
+visit distribution and value MSE against the final game result. Each epoch
+saves `zero.pth` including optimizer state, so running the same command again
+resumes training. The current trainer is CPU-based and loads the dataset into
+memory; large datasets may require substantial RAM.
+
+Export the trained checkpoint for the ONNX-enabled C++ engine:
+
+```bash
+python src/zero/pytorch/zero_torch.py export zero.pth --output zero.onnx
+```
+
+Then load `zero.onnx` using the UCI `ModelFile` option in an ONNX-enabled
+build. Training quality still needs to be measured through engine matches;
+lower training loss alone does not prove playing strength improved.
