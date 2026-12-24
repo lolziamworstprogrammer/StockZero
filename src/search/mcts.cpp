@@ -38,33 +38,6 @@ static float mcts_move_weight(const Position& p, Move m) {
     return score;
 }
 
-static float mcts_pvs_prior(
-    Thread& worker,
-    const Position& pos,
-    Move move,
-    int depth = 2
-) {
-    // Run a genuine shallow alpha-beta/PVS search from the child position.
-    // The returned score is converted back to the root side's perspective.
-    worker.pos.copy_from(pos);
-    worker.pos.do_move(move);
-
-    for (auto& frame : worker.stackArr) {
-        frame = Stack();
-        frame.cont = &worker.cont[0][0][0];
-    }
-    worker.pvIdx = 0;
-    worker.nmpMinPly = 0;
-    worker.selDepth = 0;
-
-    const Value childScore =
-        worker.search<false>(-INF, INF, depth, 1, false);
-    const double rootScore =
-        -(double)childScore * 100.0 / PAWN_CP;
-
-    return (float)rootScore;
-}
-
 static int mcts_policy_index(Move m) {
     const int from = mfrom(m), to = mto(m);
     auto baseMove = [](int a, int b) {
@@ -102,207 +75,65 @@ static int mcts_policy_index(Move m) {
 
 static void mcts_expand(
     MCTSNode& node, Position& pos, bool root,
-    const std::vector<RootMove>& rootMoves, Thread& worker,
+    const std::vector<RootMove>& rootMoves,
     int rootSide, i64 deadline = 0
 ) {
+    (void)rootSide;
     node.expanded = true;
-#ifdef USE_LEELA
-    {
-        std::vector<float> policy;
-        float wdlValue = 0.0f;
-        if (LeelaDNN::evaluate_position(pos, policy, wdlValue) && policy.size() == 1858) {
-            node.evalValue = pos.side == rootSide ? wdlValue : -wdlValue;
-            node.hasEval = true;
-            std::vector<Move> legalMoves;
-            if (root) {
-                legalMoves.reserve(rootMoves.size());
-                for (const RootMove& rm : rootMoves) legalMoves.push_back(rm.move);
-            } else {
-                Move ml[256];
-                const int n = pos.gen(ml, GEN_ALL);
-                legalMoves.reserve(n);
-                for (int i = 0; i < n; ++i)
-                    if (pos.legal(ml[i])) legalMoves.push_back(ml[i]);
-            }
-
-            std::vector<std::pair<Move, float>> moves;
-            moves.reserve(legalMoves.size());
-            float maxLogit = -1.0e30f;
-            for (Move move : legalMoves) {
-                const int pi = mcts_policy_index(move);
-                if (pi < 0 || pi >= (int)policy.size()) continue;
-                maxLogit = std::max(maxLogit, policy[pi]);
-                moves.emplace_back(move, policy[pi]);
-            }
-
-            // Never silently discard a legal move if a policy index is invalid.
-            if (!moves.empty() && moves.size() == legalMoves.size()) {
-                // Convert Leela logits to probabilities before applying search hints.
-                double total = 0.0;
-                for (auto& entry : moves) {
-                    entry.second = std::exp(std::clamp(entry.second - maxLogit, -40.0f, 0.0f));
-                    total += entry.second;
-                }
-                if (total > 0.0)
-                    for (auto& entry : moves) entry.second = (float)(entry.second / total);
-
-                // One-way AB -> MCTS guidance: read the verified TT move, never write
-                // MCTS values or moves into the shared alpha-beta table.
-                TTData cached{};
-                const bool ttHit = TT.probe(TT.at(pos.key()), pos.key(), 0, cached);
-                if (ttHit && cached.move) {
-                    for (auto& entry : moves) {
-                        if (entry.first == cached.move && entry.second < 0.20f)
-                            entry.second = 0.20f;
-                    }
-                }
-
-                // Seed Leela's root policy with a tiny shallow PVS ranking.
-                // The policy remains the base distribution; PVS only nudges the
-                // best few candidates and is bounded by the MCTS startup deadline.
-                if (root && moves.size() > 1) {
-                    std::vector<size_t> order(moves.size());
-                    std::iota(order.begin(), order.end(), 0);
-                    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-                        return moves[a].second > moves[b].second;
-                    });
-                    const size_t count = std::min<size_t>(4, order.size());
-                    std::vector<std::pair<size_t, float>> boosts;
-                    for (size_t j = 0; j < count; ++j) {
-                        if (Stop.load(std::memory_order_relaxed) ||
-                            (deadline && now_ms() >= deadline)) break;
-                        const size_t idx = order[j];
-                        const float score = mcts_pvs_prior(worker, pos, moves[idx].first, 3);
-                        boosts.emplace_back(idx, score);
-                    }
-                    if (!boosts.empty()) {
-                        float best = -1.0e30f;
-                        for (const auto& b : boosts) best = std::max(best, b.second);
-                        for (const auto& b : boosts) {
-                            const float factor = std::exp(std::clamp((b.second - best) / 500.0f, -1.0f, 0.0f));
-                            moves[b.first].second *= 0.85f + 0.30f * factor;
-                        }
-                    }
-                }
-                total = 0.0;
-                for (const auto& entry : moves) total += entry.second;
-                if (total > 0.0)
-                    for (auto& entry : moves) entry.second = (float)(entry.second / total);
-                node.unexpanded = std::move(moves);
-                if (!QuietSearchOutput)
-                    printf("info string StockZero Leela: policy priors %zu legal moves, WDL value %.3f\n",
-                        node.unexpanded.size(), node.evalValue);
-                return;
-            }
-            node.hasEval = false;
-        }
-    }
-#endif
-
+    std::vector<Move> legalMoves;
     if (root) {
-        std::vector<std::pair<Move, float>> moves;
-        std::vector<double> scores(rootMoves.size(), 0.0);
-        std::vector<size_t> candidateOrder(rootMoves.size());
-        std::iota(candidateOrder.begin(), candidateOrder.end(), 0);
-        for (size_t i = 0; i < rootMoves.size(); ++i) {
-            if (Stop.load(std::memory_order_relaxed) || (deadline && now_ms() >= deadline)) break;
-            worker.pos.copy_from(pos);
-            worker.pos.do_move(rootMoves[i].move);
-            scores[i] = -(double)worker.pos.evaluate() * 100.0 / PAWN_CP;
-            candidateOrder[i] = i;
-        }
-        std::stable_sort(candidateOrder.begin(), candidateOrder.end(),
-            [&](size_t a, size_t b) { return scores[a] > scores[b]; });
-        const size_t candidateCount = std::min<size_t>(rootMoves.size(), 2);
-        size_t pvsScored = 0;
-        for (size_t j = 0; j < candidateCount; ++j) {
-            if (Stop.load(std::memory_order_relaxed) || (deadline && now_ms() >= deadline))
-                break;
-            const size_t index = candidateOrder[j];
-            scores[index] = mcts_pvs_prior(worker, pos, rootMoves[index].move, 1);
-            ++pvsScored;
-        }
-        const double maxScore = *std::max_element(scores.begin(), scores.end());
-        double total = 0.0;
-        for (size_t i = 0; i < rootMoves.size(); ++i) {
-            const double exponent = std::clamp((scores[i] - maxScore) / 180.0, -10.0, 0.0);
-            const float prior = (float)std::exp(exponent);
-            moves.emplace_back(rootMoves[i].move, prior);
-            total += prior;
-        }
-        if (total > 0.0)
-            for (auto& entry : moves) entry.second = (float)(entry.second / total);
-        if (!QuietSearchOutput)
-            printf("info string StockZero MCTS fallback priors: NNUE %zu moves, PVS %zu/%zu candidates\n",
-                rootMoves.size(), pvsScored, candidateCount);
-        node.unexpanded = std::move(moves);
+        legalMoves.reserve(rootMoves.size());
+        for (const RootMove& rm : rootMoves) legalMoves.push_back(rm.move);
     } else {
         Move ml[256];
         const int n = pos.gen(ml, GEN_ALL);
-        std::vector<std::pair<Move, float>> moves;
-        moves.reserve(n);
-        float total = 0.0f;
-        for (int i = 0; i < n; ++i) {
-            if (!pos.legal(ml[i])) continue;
-            const float weight = std::exp(std::clamp(mcts_move_weight(pos, ml[i]), -2.0f, 3.0f));
-            moves.emplace_back(ml[i], weight);
-            total += weight;
-        }
-        if (total > 0.0f)
-            for (auto& entry : moves) entry.second /= total;
-        node.unexpanded = std::move(moves);
+        legalMoves.reserve(n);
+        for (int i = 0; i < n; ++i)
+            if (pos.legal(ml[i])) legalMoves.push_back(ml[i]);
     }
+
+    // Zero's initial policy is a deterministic legal-move prior. It uses
+    // chess features only; it never invokes Stock's PVS, NNUE, or TT.
+    std::vector<std::pair<Move, float>> moves;
+    moves.reserve(legalMoves.size());
+    float total = 0.0f;
+    for (Move move : legalMoves) {
+        if (Stop.load(std::memory_order_relaxed) ||
+            (deadline && now_ms() >= deadline)) break;
+        const float weight = std::exp(std::clamp(mcts_move_weight(pos, move), -2.0f, 3.0f));
+        moves.emplace_back(move, weight);
+        total += weight;
+    }
+    if (total > 0.0f)
+        for (auto& entry : moves) entry.second /= total;
+    node.unexpanded = std::move(moves);
 }
 
 static double mcts_leaf_value(
-    Thread& worker,
     const Position& pos,
     int rootSide,
-    int ply,
-    int depth
+    int ply
 ) {
-    // Leela remains the primary evaluator. NNUE quiescence verifies tactical
-    // leaves and can correct a materially divergent network value.
+    if (pos.is_draw(ply)) return 0.0;
 
-    if (pos.is_draw(ply))
-        return 0.0;
-
-#ifdef USE_LEELA
-    {
-        std::vector<float> policy;
-        float wdlValue = 0.0f;
-        if (LeelaDNN::evaluate_position(pos, policy, wdlValue)) {
-            const double leelaRoot = pos.side == rootSide ? wdlValue : -wdlValue;
-            worker.pos.copy_from(pos);
-            const Value tactical = worker.qsearch<true>(-INF, INF, ply, true);
-            if (Stop.load(std::memory_order_relaxed)) return leelaRoot;
-            const double nnueCp = (double)tactical * 100.0 / PAWN_CP *
-                (pos.side == rootSide ? 1.0 : -1.0);
-            const double leelaCp = std::atanh(std::clamp(leelaRoot, -0.98, 0.98)) * 650.0;
-            if (std::abs(nnueCp - leelaCp) > 150.0) {
-                // Use a bounded blend rather than allowing one noisy qsearch
-                // result to completely erase Leela's positional evaluation.
-                const double verified = std::tanh(nnueCp / 650.0);
-                return 0.35 * leelaRoot + 0.65 * verified;
-            }
-            return leelaRoot;
-        }
+    // Resolve terminal positions from the chess rules, not from another
+    // searcher. This also prevents a mate/stalemate from being treated as eval.
+    Move legal[256];
+    const int n = pos.gen(legal, GEN_ALL);
+    bool hasLegalMove = false;
+    for (int i = 0; i < n; ++i) {
+        if (pos.legal(legal[i])) { hasLegalMove = true; break; }
     }
-#endif
-
-    // QSearch detects checkmate and stalemate without a separate full move scan.
-    worker.pos.copy_from(pos);
-    TTData cached;
-    const U64 key = pos.key();
-    const bool hit = TT.probe(TT.at(key), key, ply, cached);
-    Value qscore;
-    if (hit && cached.score != NONE && cached.bound == B_EXACT) {
-        qscore = cached.score;
-    } else {
-        qscore = worker.qsearch<true>(-INF, INF, ply, true);
-        if (Stop.load(std::memory_order_relaxed)) return 0.0;
+    if (!hasLegalMove) {
+        if (!pos.in_check()) return 0.0;
+        return pos.side == rootSide ? -1.0 : 1.0;
     }
-    double cp = (double)qscore * 100.0 / PAWN_CP;
+
+    // Bootstrap evaluator for Zero while its own trainable policy/value
+    // network is being implemented. This is handcrafted chess evaluation,
+    // not Stock NNUE and not Alpha-Beta/qsearch.
+    double cp = (double)pos.evaluate_handcrafted() * 100.0 / PAWN_CP;
+    if (pos.side == BLACK) cp = -cp;
     if (pos.side != rootSide) cp = -cp;
     return std::tanh(cp / 650.0);
 }
@@ -317,7 +148,6 @@ static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMo
     root.key = rootPos.key();
     Position sim = rootPos;
     std::deque<MCTSNode> nodeArena;
-    static std::unique_ptr<Thread> leafWorker = std::make_unique<Thread>(1);
 
     const i64 began = now_ms();
     // Root-bandit only: no recursive MCTS tree and no deep PVS leaf searches.
@@ -326,7 +156,7 @@ static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMo
         ? std::max<i64>(5, std::min<i64>(100, OptimumTime / 50))
         : 40;
     const i64 deadline = began + budget;
-    mcts_expand(root, sim, true, rootMoves, *leafWorker, rootSide, deadline);
+    mcts_expand(root, sim, true, rootMoves, rootSide, deadline);
 
     int completed = 0;
     for (int it = 0; it < simulations; ++it) {
@@ -373,7 +203,7 @@ static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMo
         if (!selected) break;
         Position leaf = rootPos;
         leaf.do_move(selected->move);
-        const double value = mcts_leaf_value(*leafWorker, leaf, rootSide, 1, 0);
+        const double value = mcts_leaf_value(leaf, rootSide, 1);
         if (Stop.load(std::memory_order_relaxed)) break;
 
         ++selected->visits;
