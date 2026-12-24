@@ -106,6 +106,7 @@ def export_onnx(path: pathlib.Path, model: ZeroNet):
                       "material": {0: "batch"}, "policy_logits": {0: "batch"},
                       "value": {0: "batch"}},
         opset_version=17,
+        dynamo=False,
     )
     print(f"Exported ONNX model to {path}")
 
