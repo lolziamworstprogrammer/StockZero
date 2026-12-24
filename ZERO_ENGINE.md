@@ -27,4 +27,6 @@ Zero must not invoke Stock's Alpha-Beta search as its primary search or as a hid
 
 ## Current status
 
-This branch currently starts from the combined experimental engine. A dedicated MCTS search path, Zero neural inference, and the training pipeline are still pending. Do not treat this document as proof that the split is complete.
+The first MCTS cleanup is committed: the MCTS evaluator no longer calls Stock's PVS, qsearch, NNUE evaluation, Leela backend, or transposition-table probes. Its temporary bootstrap uses legal-move tactical priors and the shared position's handcrafted evaluation.
+
+**This is not yet the completed Zero split.** The current UCI driver still runs the combined engine's Alpha-Beta search alongside the root MCTS sidecar, and MCTS still uses the combined engine's `RootMove`/search-driver structures. The dedicated Zero-only UCI entry point, recursive PUCT tree, Zero-owned trainable policy/value network, self-play trainer, and verified `fullmake-zero.bat` build are still pending. Do not treat this branch as a standalone Zero executable yet.
