@@ -3,7 +3,7 @@ setlocal
 cd /d "%~dp0"
 
 echo Building Zero's original C++ trainer...
-g++ -O3 -std=c++17 -DNDEBUG -Wall -Wextra -pedantic -march=native -pthread src/zero/zero.cpp -o zero-train.exe
+g++ -O3 -std=c++17 -DNDEBUG -Wall -Wextra -pedantic -march=native -pthread src/zero/zero.cpp -o zero-train.exe -lz
 if errorlevel 1 (
   echo.
   echo Trainer build failed.
