@@ -2,80 +2,104 @@
 setlocal
 cd /d "%~dp0"
 
-echo Building Zero's original C++ trainer...
-g++ -O3 -std=c++17 -DNDEBUG -Wall -Wextra -pedantic -march=native -pthread src/zero/zero.cpp -o zero-train.exe -lz
-if errorlevel 1 (
-  echo.
-  echo Trainer build failed.
-  pause
-  exit /b 1
-)
+echo ==========================================
+echo          ZERO RESNET TRAINER
+echo ==========================================
+echo.
+
+set "SIMULATIONS="
+set /p "SIMULATIONS=How many simulations per move? "
+if not defined SIMULATIONS set "SIMULATIONS=128"
+
+set "GAMES="
+set /p "GAMES=How many games? "
+if not defined GAMES set "GAMES=100"
+
+set "WORKERS="
+set /p "WORKERS=How many workers? "
+if not defined WORKERS set "WORKERS=8"
 
 echo.
-echo Starting original C++ self-play trainer...
-if "%~1"=="" (
-  zero-train.exe --selfplay 1000 64 8
-) else (
-  zero-train.exe --selfplay %*
-)
-if errorlevel 1 (
-  echo.
-  echo The C++ trainer returned an error. Skipping conversion.
-  pause
-  exit /b 1
-)
-
-if not exist zero.nn (
-  echo.
-  echo No zero.nn checkpoint was created. Skipping conversion.
-  pause
-  exit /b 1
-)
-
+echo Settings:
+echo   Simulations per move: %SIMULATIONS%
+echo   Games:                %GAMES%
+echo   Workers:              %WORKERS%
 echo.
-set "CONVERT="
-set /p "CONVERT=Convert the trained zero.nn checkpoint to PyTorch zero.pth now? [Y/N]: "
-if /I not "%CONVERT%"=="Y" goto done
+
+where g++ >nul 2>nul
+if errorlevel 1 (
+  echo g++ was not found. Add your MinGW UCRT64 bin folder to PATH.
+  pause
+  exit /b 1
+)
 
 where python >nul 2>nul
 if errorlevel 1 (
   echo Python was not found. Install Python and add it to PATH.
-  goto done
+  pause
+  exit /b 1
 )
 
-python -c "import torch" >nul 2>nul
+python -c "import torch, google.protobuf" >nul 2>nul
 if errorlevel 1 (
-  echo PyTorch is missing. Install dependencies with:
+  echo Missing Python dependencies. Install them with:
   echo python -m pip install -r src/zero/pytorch/requirements.txt
-  goto done
+  pause
+  exit /b 1
 )
 
-echo.
-echo Converting C++ weights to PyTorch...
-python src/zero/pytorch/zero_torch.py import-cpp zero.nn --output zero.pth
+echo Building Zero's self-play exporter...
+g++ -O3 -std=c++17 -DNDEBUG -Wall -Wextra -pedantic -march=native -pthread src/zero/zero.cpp -o zero-train.exe -lz
 if errorlevel 1 (
-  echo Conversion failed. Your original zero.nn checkpoint is unchanged.
-  goto done
+  echo.
+  echo Build failed.
+  pause
+  exit /b 1
 )
 
-echo.
-set "EXPORT="
-set /p "EXPORT=Export zero.pth to ONNX zero.onnx now? [Y/N]: "
-if /I not "%EXPORT%"=="Y" goto done
+if exist zero-selfplay.jsonl del /q zero-selfplay.jsonl
 
-python -c "import onnx" >nul 2>nul
+echo.
+echo Generating self-play training data...
+zero-train.exe --selfplay-export %GAMES% %SIMULATIONS% %WORKERS% zero-selfplay.jsonl
 if errorlevel 1 (
-  echo ONNX package is missing. Install dependencies with:
-  echo python -m pip install -r src/zero/pytorch/requirements.txt
-  goto done
+  echo.
+  echo Self-play export failed.
+  pause
+  exit /b 1
+)
+
+if not exist zero-selfplay.jsonl (
+  echo.
+  echo No self-play dataset was created.
+  pause
+  exit /b 1
 )
 
 echo.
-echo Exporting ONNX model...
-python src/zero/pytorch/zero_torch.py export zero.pth --output zero.onnx
-if errorlevel 1 echo ONNX export failed. zero.pth is still available.
+echo Training Zero's ResNet...
+python src/zero/pytorch/zero_resnet.py train zero-selfplay.jsonl --output zero-resnet.pth --epochs 5 --batch-size 32
+if errorlevel 1 (
+  echo.
+  echo ResNet training failed. The self-play dataset is preserved.
+  pause
+  exit /b 1
+)
 
-:done
 echo.
-echo Trainer workflow finished.
+echo Exporting trained weights to Zero's protobuf gzip checkpoint...
+python src/zero/pytorch/zero_checkpoint.py export zero-resnet.pth --output zero-resnet.pb.gz
+if errorlevel 1 (
+  echo.
+  echo Checkpoint export failed. zero-resnet.pth is still available.
+  pause
+  exit /b 1
+)
+
+echo.
+echo ==========================================
+echo Training complete!
+echo Created: zero-resnet.pth
+echo Created: zero-resnet.pb.gz
+echo ==========================================
 pause
