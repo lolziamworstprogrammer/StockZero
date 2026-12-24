@@ -37,9 +37,9 @@ static bool parse_pb_tensor(const std::string& bytes,PbTensor& t,std::string& na
   else if(field==3&&wire==0){std::uint64_t v;if(!pb_varint(bytes,p,v)||v>std::numeric_limits<std::uint32_t>::max())return false;t.shape.push_back((std::uint32_t)v);}
   else if(!pb_skip(bytes,p,wire))return false;
  }
- if(dtype!="float32"||raw.size()%sizeof(float))return false;
  std::size_t count=1;for(auto d:t.shape){if(d&&count>std::numeric_limits<std::size_t>::max()/d)return false;count*=d;}
- if(count!=raw.size()/sizeof(float))return false;
+ if(dtype=="int64")return raw.size()==count*sizeof(std::int64_t)&&!name.empty();
+ if(dtype!="float32"||raw.size()!=count*sizeof(float))return false;
  t.data.resize(count);if(count)std::memcpy(t.data.data(),raw.data(),raw.size());return !name.empty();
 }
 static bool inflate_gzip(const std::string& compressed,std::string& plain){
@@ -93,9 +93,9 @@ struct ZeroResNet {
    const float *g,*be,*mean,*var;std::string bn=pre+"bn2.";if(!tensor(bn+"weight",64,g)||!tensor(bn+"bias",64,be)||!tensor(bn+"running_mean",64,mean)||!tensor(bn+"running_var",64,var))return false;
    for(int ch=0;ch<64;ch++){float scale=g[ch]/std::sqrt(var[ch]+1e-5f),shift=be[ch]-mean[ch]*scale;for(int i=0;i<64;i++){std::size_t z=(std::size_t)ch*64+i;c[z]=std::max(0.0f,c[z]*scale+shift+residual[z]);}}x.swap(c);
   }
-  if(!conv(x,64,2,1,"policy_conv",y))return false;const float* pcBias;if(!tensor("policy_conv.bias",2,pcBias))return false;for(int ch=0;ch<2;ch++)for(int i=0;i<64;i++)y[(std::size_t)ch*64+i]=std::max(0.0f,y[(std::size_t)ch*64+i]+pcBias[ch]);
+  if(!conv(x,64,2,1,"policy_conv",y))return false;for(float& z:y)z=std::max(0.0f,z);
   std::vector<float> policyInput=y,logits;if(!linear(policyInput,128,4096,"policy_fc",logits))return false;
-  if(!conv(x,64,1,1,"value_conv",y))return false;const float* vcBias;if(!tensor("value_conv.bias",1,vcBias))return false;for(float& z:y)z=std::max(0.0f,z+vcBias[0]);
+  if(!conv(x,64,1,1,"value_conv",y))return false;for(float& z:y)z=std::max(0.0f,z);
   std::vector<float> valueInput=y,hidden,out;if(!linear(valueInput,64,64,"value_fc",hidden))return false;for(float& z:hidden)z=std::max(0.0f,z);if(!linear(hidden,64,3,"value_out",out))return false;
   float vmax=*std::max_element(out.begin(),out.end()),den=0;for(float& z:out){z=std::exp(z-vmax);den+=z;}if(!(den>0))return false;value=(out[2]-out[0])/den;
   double mx=-1e100;for(M m:moves)mx=std::max(mx,(double)logits[m.f*64+m.t]);priors.resize(moves.size());double total=0;for(std::size_t i=0;i<moves.size();i++){priors[i]=std::exp((double)logits[moves[i].f*64+moves[i].t]-mx);total+=priors[i];}if(!(total>0)||!std::isfinite(total)){double p=moves.empty()?0:1.0/moves.size();for(double& z:priors)z=p;}else for(double& z:priors)z/=total;return true;
