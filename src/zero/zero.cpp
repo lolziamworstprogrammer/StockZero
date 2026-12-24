@@ -7,6 +7,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -144,6 +145,7 @@ struct Net{
  double val(const B&b,const Hidden&h)const{double x=valueBias+material(b);for(int j=0;j<H;j++)x+=h[j]*valueWeight[j];return std::tanh(x);}
  double val(const B&b)const{return val(b,hidden(b));}
  bool load_onnx(const std::string& f){
+  resnet.reset();
 #ifdef ZERO_USE_ONNX
   try { std::ifstream file(f,std::ios::binary); if(!file){std::cerr<<"Cannot open ONNX model: "<<f<<std::endl;return false;} std::vector<char> bytes((std::istreambuf_iterator<char>(file)),std::istreambuf_iterator<char>()); if(bytes.empty()){std::cerr<<"ONNX model is empty: "<<f<<std::endl;return false;} Ort::SessionOptions options; options.SetIntraOpNumThreads(1); options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL); ortSession=std::make_unique<Ort::Session>(ortEnv,bytes.data(),bytes.size(),options); return true; }
   catch(const Ort::Exception& e){std::cerr<<"Zero ONNX load failed: "<<e.what()<<std::endl;ortSession.reset();return false;}
