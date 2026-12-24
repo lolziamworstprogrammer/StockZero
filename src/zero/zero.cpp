@@ -15,10 +15,93 @@
 #include <thread>
 #include <vector>
 #include <unordered_map>
+#include <cstring>
+#include <limits>
+#include <map>
+#include <cstdint>
+#include <zlib.h>
 #ifdef ZERO_USE_ONNX
 #include <onnxruntime_cxx_api.h>
 #endif
 namespace z {
+
+struct PbTensor { std::vector<std::uint32_t> shape; std::vector<float> data; };
+static bool pb_varint(const std::string& s,std::size_t& p,std::uint64_t& v){v=0;int shift=0;while(p<s.size()&&shift<64){unsigned char c=(unsigned char)s[p++];v|=std::uint64_t(c&127)<<shift;if(!(c&128))return true;shift+=7;}return false;}
+static bool pb_bytes(const std::string& s,std::size_t& p,std::string& out){std::uint64_t n;if(!pb_varint(s,p,n)||n>s.size()-p)return false;out.assign(s.data()+p,(std::size_t)n);p+=(std::size_t)n;return true;}
+static bool pb_skip(const std::string& s,std::size_t& p,int wire){std::uint64_t n;if(wire==0)return pb_varint(s,p,n);if(wire==1){if(s.size()-p<8)return false;p+=8;return true;}if(wire==2){if(!pb_varint(s,p,n)||n>s.size()-p)return false;p+=(std::size_t)n;return true;}if(wire==5){if(s.size()-p<4)return false;p+=4;return true;}return false;}
+static bool parse_pb_tensor(const std::string& bytes,PbTensor& t,std::string& name,std::string& dtype){
+ std::size_t p=0;std::string raw;
+ while(p<bytes.size()){std::uint64_t tag;if(!pb_varint(bytes,p,tag)||!tag)return false;int field=int(tag>>3),wire=int(tag&7);
+  if((field==1||field==2||field==4)&&wire==2){std::string v;if(!pb_bytes(bytes,p,v))return false;if(field==1)name=v;else if(field==2)dtype=v;else raw=std::move(v);}
+  else if(field==3&&wire==2){std::string packed;if(!pb_bytes(bytes,p,packed))return false;std::size_t q=0;while(q<packed.size()){std::uint64_t v;if(!pb_varint(packed,q,v)||v>std::numeric_limits<std::uint32_t>::max())return false;t.shape.push_back((std::uint32_t)v);}}
+  else if(field==3&&wire==0){std::uint64_t v;if(!pb_varint(bytes,p,v)||v>std::numeric_limits<std::uint32_t>::max())return false;t.shape.push_back((std::uint32_t)v);}
+  else if(!pb_skip(bytes,p,wire))return false;
+ }
+ if(dtype!="float32"||raw.size()%sizeof(float))return false;
+ std::size_t count=1;for(auto d:t.shape){if(d&&count>std::numeric_limits<std::size_t>::max()/d)return false;count*=d;}
+ if(count!=raw.size()/sizeof(float))return false;
+ t.data.resize(count);if(count)std::memcpy(t.data.data(),raw.data(),raw.size());return !name.empty();
+}
+static bool inflate_gzip(const std::string& compressed,std::string& plain){
+ z_stream zs{};zs.next_in=(Bytef*)compressed.data();zs.avail_in=(uInt)compressed.size();
+ if(inflateInit2(&zs,16+MAX_WBITS)!=Z_OK)return false;
+ char buffer[65536];int ret=Z_OK;plain.clear();
+ while(ret==Z_OK){zs.next_out=(Bytef*)buffer;zs.avail_out=sizeof(buffer);ret=inflate(&zs,Z_NO_FLUSH);plain.append(buffer,sizeof(buffer)-zs.avail_out);}
+ inflateEnd(&zs);return ret==Z_STREAM_END;
+}
+struct ZeroResNet {
+ std::map<std::string,PbTensor> tensors;
+ const PbTensor* get(const std::string& n)const{auto i=tensors.find(n);return i==tensors.end()?nullptr:&i->second;}
+ bool tensor(const std::string& n,std::size_t count,const float*& p)const{auto*t=get(n);if(!t||t->data.size()!=count)return false;p=t->data.data();return true;}
+ static bool load(const std::string& path,ZeroResNet& net,std::uint64_t& step){
+  std::ifstream in(path,std::ios::binary);if(!in)return false;std::string compressed((std::istreambuf_iterator<char>(in)),{}),raw;if(compressed.empty()||!inflate_gzip(compressed,raw))return false;
+  std::size_t p=0;std::uint64_t version=0,channels=0,blocks=0,planes=0;std::string arch;std::map<std::string,PbTensor> parsed;
+  while(p<raw.size()){std::uint64_t tag;if(!pb_varint(raw,p,tag)||!tag)return false;int field=int(tag>>3),wire=int(tag&7);
+   if((field==2||field==7)&&wire==2){std::string value;if(!pb_bytes(raw,p,value))return false;if(field==2)arch=value;else{PbTensor t;std::string name,dtype;if(!parse_pb_tensor(value,t,name,dtype)||parsed.count(name))return false;parsed.emplace(name,std::move(t));}}
+   else if((field==1||field==3||field==4||field==5||field==6)&&wire==0){std::uint64_t v;if(!pb_varint(raw,p,v))return false;if(field==1)version=v;else if(field==3)channels=v;else if(field==4)blocks=v;else if(field==5)planes=v;else if(field==6)step=v;}
+   else if(!pb_skip(raw,p,wire))return false;
+  }
+  if(version!=1||arch!="zero-resnet-v1"||channels!=64||blocks!=4||planes!=13||parsed.empty())return false;
+  net.tensors=std::move(parsed);
+  const float* q=nullptr;
+  const std::pair<const char*,std::size_t> required[]={{"stem.0.weight",64*13*9},{"stem.1.weight",64},{"stem.1.bias",64},{"stem.1.running_mean",64},{"stem.1.running_var",64},{"policy_conv.weight",2*64},{"policy_conv.bias",2},{"policy_fc.weight",4096*128},{"policy_fc.bias",4096},{"value_conv.weight",64},{"value_conv.bias",1},{"value_fc.weight",64*64},{"value_fc.bias",64},{"value_out.weight",3*64},{"value_out.bias",3}};
+  for(auto& x:required)if(!net.tensor(x.first,x.second,q))return false;
+  for(int b=0;b<4;b++)for(int c=1;c<=2;c++){std::string pre="tower."+std::to_string(b)+".";std::string conv=pre+"conv"+std::to_string(c)+".weight",bn=pre+"bn"+std::to_string(c)+".";if(!net.tensor(conv,64*64*9,q))return false;for(const char* suffix:{"weight","bias","running_mean","running_var"})if(!net.tensor(bn+suffix,64,q))return false;}
+  return true;
+ }
+ bool conv(const std::vector<float>& x,int ic,int oc,int k,const std::string& name,std::vector<float>& y)const{
+  const float *w,*bias=nullptr;if(!tensor(name+".weight",(std::size_t)oc*ic*k*k,w))return false;
+  auto*bt=get(name+".bias");if(bt){if(bt->data.size()!=(std::size_t)oc)return false;bias=bt->data.data();}
+  y.assign((std::size_t)oc*64,0);
+  for(int o=0;o<oc;o++)for(int r=0;r<8;r++)for(int c=0;c<8;c++){float sum=bias?bias[o]:0;
+   for(int i=0;i<ic;i++)for(int ky=0;ky<k;ky++)for(int kx=0;kx<k;kx++){int yy=r+ky-k/2,xx=c+kx-k/2;if(yy<0||yy>=8||xx<0||xx>=8)continue;sum+=w[((o*ic+i)*k+ky)*k+kx]*x[(std::size_t)i*64+yy*8+xx];}
+   y[(std::size_t)o*64+r*8+c]=sum;
+  }return true;
+ }
+ bool bn_relu(std::vector<float>& x,const std::string& name)const{
+  const float *g,*b,*m,*v;if(!tensor(name+".weight",64,g)||!tensor(name+".bias",64,b)||!tensor(name+".running_mean",64,m)||!tensor(name+".running_var",64,v))return false;
+  for(int c=0;c<64;c++){float scale=g[c]/std::sqrt(v[c]+1e-5f),shift=b[c]-m[c]*scale;for(int i=0;i<64;i++){float& z=x[(std::size_t)c*64+i];z=std::max(0.0f,z*scale+shift);}}return true;
+ }
+ bool linear(const std::vector<float>& x,int ni,int no,const std::string& name,std::vector<float>& y)const{
+  const float *w,*b;if(!tensor(name+".weight",(std::size_t)ni*no,w)||!tensor(name+".bias",no,b)||x.size()!=(std::size_t)ni)return false;
+  y.resize(no);for(int o=0;o<no;o++){float s=b[o];for(int i=0;i<ni;i++)s+=w[(std::size_t)o*ni+i]*x[i];y[o]=s;}return true;
+ }
+ bool infer(const B& b,const std::vector<M>& moves,std::vector<double>& priors,double& value)const{
+  std::vector<float>x(13*64,0);for(int sq=0;sq<64;sq++)if(b.a[sq]){int plane=(b.a[sq]>0?0:6)+std::abs(b.a[sq])-1;x[(std::size_t)plane*64+sq]=1.0f;}for(int sq=0;sq<64;sq++)x[12*64+sq]=(float)b.side;
+  std::vector<float> y;if(!conv(x,13,64,3,"stem.0",y)||!bn_relu(y,"stem.1"))return false;x.swap(y);
+  for(int block=0;block<4;block++){std::vector<float> residual=x,a,c;std::string pre="tower."+std::to_string(block)+".";if(!conv(x,64,64,3,pre+"conv1",a)||!bn_relu(a,pre+"bn1")||!conv(a,64,64,3,pre+"conv2",c))return false;
+   const float *g,*be,*mean,*var;std::string bn=pre+"bn2.";if(!tensor(bn+"weight",64,g)||!tensor(bn+"bias",64,be)||!tensor(bn+"running_mean",64,mean)||!tensor(bn+"running_var",64,var))return false;
+   for(int ch=0;ch<64;ch++){float scale=g[ch]/std::sqrt(var[ch]+1e-5f),shift=be[ch]-mean[ch]*scale;for(int i=0;i<64;i++){std::size_t z=(std::size_t)ch*64+i;c[z]=std::max(0.0f,c[z]*scale+shift+residual[z]);}}x.swap(c);
+  }
+  if(!conv(x,64,2,1,"policy_conv",y))return false;const float* pcBias;if(!tensor("policy_conv.bias",2,pcBias))return false;for(int ch=0;ch<2;ch++)for(int i=0;i<64;i++)y[(std::size_t)ch*64+i]=std::max(0.0f,y[(std::size_t)ch*64+i]+pcBias[ch]);
+  std::vector<float> policyInput=y,logits;if(!linear(policyInput,128,4096,"policy_fc",logits))return false;
+  if(!conv(x,64,1,1,"value_conv",y))return false;const float* vcBias;if(!tensor("value_conv.bias",1,vcBias))return false;for(float& z:y)z=std::max(0.0f,z+vcBias[0]);
+  std::vector<float> valueInput=y,hidden,out;if(!linear(valueInput,64,64,"value_fc",hidden))return false;for(float& z:hidden)z=std::max(0.0f,z);if(!linear(hidden,64,3,"value_out",out))return false;
+  float vmax=*std::max_element(out.begin(),out.end()),den=0;for(float& z:out){z=std::exp(z-vmax);den+=z;}if(!(den>0))return false;value=(out[2]-out[0])/den;
+  double mx=-1e100;for(M m:moves)mx=std::max(mx,(double)logits[m.f*64+m.t]);priors.resize(moves.size());double total=0;for(std::size_t i=0;i<moves.size();i++){priors[i]=std::exp((double)logits[moves[i].f*64+moves[i].t]-mx);total+=priors[i];}if(!(total>0)||!std::isfinite(total)){double p=moves.empty()?0:1.0/moves.size();for(double& z:priors)z=p;}else for(double& z:priors)z/=total;return true;
+ }
+};
+
 struct M{int f=-1,t=-1,p=0;bool ep=false,cs=false;};
 std::string mt(M m){std::string s; s+=char('a'+m.f%8);s+=char('1'+m.f/8);s+=char('a'+m.t%8);s+=char('1'+m.t/8);if(m.p)s+=char(std::tolower(" pnbrqk"[m.p]));return s;}
 struct B{
@@ -48,6 +131,8 @@ std::uint64_t perft(B b,int depth){if(depth==0)return 1;std::uint64_t n=0;for(M 
 void display(const B&b){for(int r=7;r>=0;r--){std::cout<<r+1<<" ";for(int f=0;f<8;f++){int p=b.a[r*8+f];char ch=p? " pnbrqk"[std::abs(p)]:'.';if(p<0)ch=char(std::toupper(ch));std::cout<<ch<<" ";}std::cout<<"\n";}std::cout<<"  a b c d e f g h\n";std::cout<<"Side: "<<(b.side?"black":"white")<<"  Castling: ";if(!b.cr)std::cout<<"-";else{if(b.cr&1)std::cout<<"K";if(b.cr&2)std::cout<<"Q";if(b.cr&4)std::cout<<"k";if(b.cr&8)std::cout<<"q";}std::cout<<"  EP: "<<(b.ep<0?"-":std::string(1,char('a'+b.ep%8))+char('1'+b.ep/8))<<"\n";}
 struct Net{
  static constexpr int H=16;
+ std::unique_ptr<ZeroResNet> resnet;
+ bool load_pb_gz(const std::string& f){auto model=std::make_unique<ZeroResNet>();std::uint64_t step=0;if(!ZeroResNet::load(f,*model,step)){std::cerr<<"Invalid Zero ResNet protobuf checkpoint: "<<f<<std::endl;return false;}resnet=std::move(model);std::cerr<<"Zero ResNet loaded: "<<f<<" (step "<<step<<")"<<std::endl;return true;}
  using Hidden=std::array<double,H>;
  std::array<double,768*H>in{};std::array<double,4096*H>out{};std::array<double,4096>outBias{};
  std::array<double,H>hiddenBias{},valueWeight{};std::array<double,2*H>sideBias{};double valueBias=0;
@@ -67,6 +152,7 @@ struct Net{
 #endif
  }
  bool evaluate(const B& b,const std::vector<M>& moves,std::vector<double>& priors,double& value)const{
+  if(resnet&&resnet->infer(b,moves,priors,value))return true;
 #ifdef ZERO_USE_ONNX
   if(ortSession){
    std::array<float,768> board{}; for(int sq=0;sq<64;sq++)if(b.a[sq]){int plane=(b.a[sq]>0?0:6)+std::abs(b.a[sq])-1;board[plane*64+sq]=1.0f;}
@@ -89,7 +175,7 @@ struct Net{
   if(moves.empty()){priors.clear();value=val(b);return true;}
   auto h=hidden(b);double mx=-1e100;for(M m:moves)mx=std::max(mx,logit(h,m));priors.resize(moves.size());double total=0;for(std::size_t i=0;i<moves.size();i++){priors[i]=std::exp(logit(h,moves[i])-mx);total+=priors[i];}if(total<=0||!std::isfinite(total)){for(double&x:priors)x=1.0/moves.size();}else for(double&x:priors)x/=total;value=val(b,h);return true;
  }
- bool load(std::string f){std::ifstream i(f,std::ios::binary);char h[8];if(!i.read(h,8)||std::string(h,7)!="ZERONN2"||h[7]!=0)return false;i.read((char*)in.data(),sizeof(in));i.read((char*)out.data(),sizeof(out));i.read((char*)outBias.data(),sizeof(outBias));i.read((char*)hiddenBias.data(),sizeof(hiddenBias));i.read((char*)sideBias.data(),sizeof(sideBias));i.read((char*)valueWeight.data(),sizeof(valueWeight));i.read((char*)&valueBias,sizeof(valueBias));return bool(i);}
+ bool load(std::string f){if(f.size()>=6&&f.substr(f.size()-6)==".pb.gz")return load_pb_gz(f);resnet.reset();std::ifstream i(f,std::ios::binary);char h[8];if(!i.read(h,8)||std::string(h,7)!="ZERONN2"||h[7]!=0)return false;i.read((char*)in.data(),sizeof(in));i.read((char*)out.data(),sizeof(out));i.read((char*)outBias.data(),sizeof(outBias));i.read((char*)hiddenBias.data(),sizeof(hiddenBias));i.read((char*)sideBias.data(),sizeof(sideBias));i.read((char*)valueWeight.data(),sizeof(valueWeight));i.read((char*)&valueBias,sizeof(valueBias));return bool(i);}
  void save(std::string f){std::ofstream o(f,std::ios::binary);o.write("ZERONN2",8);o.write((char*)in.data(),sizeof(in));o.write((char*)out.data(),sizeof(out));o.write((char*)outBias.data(),sizeof(outBias));o.write((char*)hiddenBias.data(),sizeof(hiddenBias));o.write((char*)sideBias.data(),sizeof(sideBias));o.write((char*)valueWeight.data(),sizeof(valueWeight));o.write((char*)&valueBias,sizeof(valueBias));}
 };
 struct N{int visits=0;double sum=0;std::vector<M>moves;std::vector<double>prior;std::vector<int>ev;std::vector<double>es;std::vector<std::unique_ptr<N>>child;bool expanded=false;};
@@ -193,10 +279,10 @@ int selfplay(Net&n,int games,int sims,int threads,const std::string& exportPath=
  return static_cast<int>(totalPositions);
 }
 }
-int main(int argc,char**argv){using namespace z;if(argc>1&&std::string(argv[1])=="--perft"){int d=argc>2?std::atoi(argv[2]):3;std::cout<<perft(B::start(),d)<<"\n";return 0;}Net net;bool modelLoaded=net.load("zero.nn");if(argc>1&&std::string(argv[1])=="--selfplay-export"){std::cerr<<"Zero checkpoint: "<<(modelLoaded?"loaded zero.nn":"fresh initialization (no valid zero.nn)")<<"\\n";int g=argc>2?std::atoi(argv[2]):4,s=argc>3?std::atoi(argv[3]):64,t=argc>4?std::atoi(argv[4]):std::max(1,(int)std::thread::hardware_concurrency()/2);std::string path=argc>5?argv[5]:"zero-selfplay.jsonl";std::cout<<"exported positions "<<selfplay(net,std::max(1,g),std::max(8,s),std::max(1,t),path)<<" to "<<path<<"\\n";return 0;}if(argc>1&&std::string(argv[1])=="--selfplay"){std::cerr<<"Zero checkpoint: "<<(modelLoaded?"loaded zero.nn":"fresh initialization (no valid zero.nn)")<<"\n";int g=argc>2?std::atoi(argv[2]):4,s=argc>3?std::atoi(argv[3]):64,t=argc>4?std::atoi(argv[4]):std::max(1,(int)std::thread::hardware_concurrency()/2);std::cout<<"trained positions "<<selfplay(net,std::max(1,g),std::max(8,s),std::max(1,t))<<"\n";return 0;}
+int main(int argc,char**argv){using namespace z;if(argc>1&&std::string(argv[1])=="--perft"){int d=argc>2?std::atoi(argv[2]):3;std::cout<<perft(B::start(),d)<<"\n";return 0;}Net net;bool modelLoaded=net.load("zero-resnet.pb.gz");if(!modelLoaded)modelLoaded=net.load("zero.nn");if(argc>1&&std::string(argv[1])=="--selfplay-export"){std::cerr<<"Zero checkpoint: "<<(modelLoaded?"loaded zero.nn":"fresh initialization (no valid zero.nn)")<<"\\n";int g=argc>2?std::atoi(argv[2]):4,s=argc>3?std::atoi(argv[3]):64,t=argc>4?std::atoi(argv[4]):std::max(1,(int)std::thread::hardware_concurrency()/2);std::string path=argc>5?argv[5]:"zero-selfplay.jsonl";std::cout<<"exported positions "<<selfplay(net,std::max(1,g),std::max(8,s),std::max(1,t),path)<<" to "<<path<<"\\n";return 0;}if(argc>1&&std::string(argv[1])=="--selfplay"){std::cerr<<"Zero checkpoint: "<<(modelLoaded?"loaded zero.nn":"fresh initialization (no valid zero.nn)")<<"\n";int g=argc>2?std::atoi(argv[2]):4,s=argc>3?std::atoi(argv[3]):64,t=argc>4?std::atoi(argv[4]):std::max(1,(int)std::thread::hardware_concurrency()/2);std::cout<<"trained positions "<<selfplay(net,std::max(1,g),std::max(8,s),std::max(1,t))<<"\n";return 0;}
  B b=B::start();std::string line,t;int sims=160;while(std::getline(std::cin,line)){
  std::istringstream in(line);in>>t;
- if(t=="uci")std::cout<<"id name Zero Independent PUCT 0.1\nid author StockZero\noption name Simulations type spin default 160 min 1 max 100000\noption name ModelFile type string default zero.nn\nuciok\n";
+ if(t=="uci")std::cout<<"id name Zero Independent PUCT 0.1\nid author StockZero\noption name Simulations type spin default 160 min 1 max 100000\noption name ModelFile type string default zero-resnet.pb.gz\nuciok\n";
  else if(t=="isready")std::cout<<"readyok\n";
  else if(t=="quit")break;
  else if(t=="ucinewgame")b=B::start();
