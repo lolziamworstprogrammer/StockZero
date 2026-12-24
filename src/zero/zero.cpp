@@ -13,6 +13,9 @@
 #include <thread>
 #include <vector>
 #include <unordered_map>
+#ifdef ZERO_USE_ONNX
+#include <onnxruntime_cxx_api.h>
+#endif
 namespace z {
 struct M{int f=-1,t=-1,p=0;bool ep=false,cs=false;};
 std::string mt(M m){std::string s; s+=char('a'+m.f%8);s+=char('1'+m.f/8);s+=char('a'+m.t%8);s+=char('1'+m.t/8);if(m.p)s+=char(std::tolower(" pnbrqk"[m.p]));return s;}
@@ -53,11 +56,42 @@ struct Net{
  double material(const B&b)const{static constexpr double piece[7]={0,1.0,3.2,3.3,5.0,9.0,0};double x=0;for(int s=0;s<64;s++)if(b.a[s])x+=(b.a[s]>0?1.0:-1.0)*piece[std::abs(b.a[s])];return (b.side?-1.0:1.0)*x/20.0;}
  double val(const B&b,const Hidden&h)const{double x=valueBias+material(b);for(int j=0;j<H;j++)x+=h[j]*valueWeight[j];return std::tanh(x);}
  double val(const B&b)const{return val(b,hidden(b));}
+ bool load_onnx(const std::string& f){
+#ifdef ZERO_USE_ONNX
+  try { Ort::SessionOptions options; options.SetIntraOpNumThreads(1); options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL); ortSession=std::make_unique<Ort::Session>(ortEnv,f.c_str(),options); return true; }
+  catch(const Ort::Exception& e){std::cerr<<"Zero ONNX load failed: "<<e.what()<<std::endl;ortSession.reset();return false;}
+#else
+  (void)f; std::cerr<<"Zero was built without ONNX Runtime support"<<std::endl; return false;
+#endif
+ }
+ bool evaluate(const B& b,const std::vector<M>& moves,std::vector<double>& priors,double& value)const{
+#ifdef ZERO_USE_ONNX
+  if(ortSession){
+   std::array<float,768> board{}; for(int sq=0;sq<64;sq++)if(b.a[sq]){int plane=(b.a[sq]>0?0:6)+std::abs(b.a[sq])-1;board[plane*64+sq]=1.0f;}
+   std::array<int64_t,1> side{b.side}; std::array<float,1> materialInput{static_cast<float>(material(b))};
+   std::array<int64_t,2> boardShape{1,768}; std::array<int64_t,1> scalarShape{1};
+   auto memory=Ort::MemoryInfo::CreateCpu(OrtArenaAllocator,OrtMemTypeDefault);
+   std::vector<Ort::Value> inputs;
+   inputs.push_back(Ort::Value::CreateTensor<float>(memory,board.data(),board.size(),boardShape.data(),boardShape.size()));
+   inputs.push_back(Ort::Value::CreateTensor<int64_t>(memory,side.data(),side.size(),scalarShape.data(),scalarShape.size()));
+   inputs.push_back(Ort::Value::CreateTensor<float>(memory,materialInput.data(),materialInput.size(),scalarShape.data(),scalarShape.size()));
+   const char* inputNames[]={"board","side","material"}; const char* outputNames[]={"policy_logits","value"};
+   auto outputs=ortSession->Run(Ort::RunOptions{nullptr},inputNames,inputs.data(),inputs.size(),outputNames,2);
+   const float* logits=outputs[0].GetTensorData<float>(); value=outputs[1].GetTensorData<float>()[0];
+   double mx=-1e100;for(M m:moves)mx=std::max(mx,double(logits[m.f*64+m.t]));
+   double total=0;priors.resize(moves.size());for(std::size_t i=0;i<moves.size();i++){priors[i]=std::exp(double(logits[moves[i].f*64+moves[i].t])-mx);total+=priors[i];}
+   if(total<=0||!std::isfinite(total)){double p=moves.empty()?0:1.0/moves.size();for(double&x:priors)x=p;}else for(double&x:priors)x/=total;
+   return true;
+  }
+#endif
+  if(moves.empty()){priors.clear();value=val(b);return true;}
+  auto h=hidden(b);double mx=-1e100;for(M m:moves)mx=std::max(mx,logit(h,m));priors.resize(moves.size());double total=0;for(std::size_t i=0;i<moves.size();i++){priors[i]=std::exp(logit(h,moves[i])-mx);total+=priors[i];}if(total<=0||!std::isfinite(total)){for(double&x:priors)x=1.0/moves.size();}else for(double&x:priors)x/=total;value=val(b,h);return true;
+ }
  bool load(std::string f){std::ifstream i(f,std::ios::binary);char h[8];if(!i.read(h,8)||std::string(h,8)!="ZERONN2")return false;i.read((char*)in.data(),sizeof(in));i.read((char*)out.data(),sizeof(out));i.read((char*)outBias.data(),sizeof(outBias));i.read((char*)hiddenBias.data(),sizeof(hiddenBias));i.read((char*)sideBias.data(),sizeof(sideBias));i.read((char*)valueWeight.data(),sizeof(valueWeight));i.read((char*)&valueBias,sizeof(valueBias));return bool(i);}
  void save(std::string f){std::ofstream o(f,std::ios::binary);o.write("ZERONN2",8);o.write((char*)in.data(),sizeof(in));o.write((char*)out.data(),sizeof(out));o.write((char*)outBias.data(),sizeof(outBias));o.write((char*)hiddenBias.data(),sizeof(hiddenBias));o.write((char*)sideBias.data(),sizeof(sideBias));o.write((char*)valueWeight.data(),sizeof(valueWeight));o.write((char*)&valueBias,sizeof(valueBias));}
 };
 struct N{int visits=0;double sum=0;std::vector<M>moves;std::vector<double>prior;std::vector<int>ev;std::vector<double>es;std::vector<std::unique_ptr<N>>child;bool expanded=false;};
-struct Search{Net&net;int sims;std::mt19937 rng{0x5A17u};double visit(B b,N&n){if(!n.expanded){n.moves=b.legal();n.expanded=true;if(n.moves.empty())return b.check(b.side)?-1:0;auto h=net.hidden(b);double mx=-1e9;for(M m:n.moves)mx=std::max(mx,net.logit(h,m));double z=0;for(M m:n.moves){double x=std::exp(net.logit(h,m)-mx);n.prior.push_back(x);z+=x;}for(double&x:n.prior)x/=z;n.ev.resize(n.moves.size());n.es.resize(n.moves.size());n.child.resize(n.moves.size());double value=net.val(b);n.visits++;n.sum+=value;return value;}
+struct Search{Net&net;int sims;std::mt19937 rng{0x5A17u};double visit(B b,N&n){if(!n.expanded){n.moves=b.legal();n.expanded=true;if(n.moves.empty())return b.check(b.side)?-1:0;double value=0;net.evaluate(b,n.moves,n.prior,value);n.ev.resize(n.moves.size());n.es.resize(n.moves.size());n.child.resize(n.moves.size());n.visits++;n.sum+=value;return value;}
  if(n.moves.empty())return b.check(b.side)?-1:0;int bi=0;double best=-1e99;std::uniform_int_distribution<int>coin(0,1);for(int i=0;i<(int)n.moves.size();i++){double q=n.ev[i]?n.es[i]/n.ev[i]:n.sum/(n.visits+1.0)-.2;double u=1.5*n.prior[i]*std::sqrt(n.visits+1.0)/(1+n.ev[i]);double score=q+u;if(score>best+1e-12){best=score;bi=i;}else if(std::abs(score-best)<=1e-12&&coin(rng))bi=i;}
  B next=b;next.play(n.moves[bi]);if(!n.child[bi])n.child[bi]=std::make_unique<N>();double v=-visit(next,*n.child[bi]);n.ev[bi]++;n.es[bi]+=v;n.visits++;n.sum+=v;return v;}
  void run(B b,N&root){for(int i=0;i<sims;i++)visit(b,root);}};
@@ -141,7 +175,7 @@ int main(int argc,char**argv){using namespace z;if(argc>1&&std::string(argv[1])=
  else if(t=="isready")std::cout<<"readyok\n";
  else if(t=="quit")break;
  else if(t=="ucinewgame")b=B::start();
- else if(t=="setoption"){std::string w,name,val;in>>w;while(in>>w&&w!="value")name+=(name.empty()?"":" ")+w;in>>val;if(name=="Simulations")sims=std::max(1,std::atoi(val.c_str()));if(name=="ModelFile")net.load(val);}
+ else if(t=="setoption"){std::string w,name,val;in>>w;while(in>>w&&w!="value")name+=(name.empty()?"":" ")+w;in>>val;if(name=="Simulations")sims=std::max(1,std::atoi(val.c_str()));if(name=="ModelFile"){if(val.size()>=5&&val.substr(val.size()-5)==".onnx")net.load_onnx(val);else net.load(val);}}
  else if(t=="position"){std::string kind;in>>kind;if(kind=="startpos")b=B::start();else if(kind=="fen"){std::string f,w;for(int i=0;i<6&&in>>w;i++){if(i)f+=' ';f+=w;}b.fen(f);}std::string moves;if(in>>moves&&moves=="moves"){while(in>>moves){M m=parse(b,moves);if(m.f>=0)b.play(m);}}}
  else if(t=="d")display(b);
  else if(t=="go"){
