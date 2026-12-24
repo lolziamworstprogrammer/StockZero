@@ -114,7 +114,7 @@ struct ZeroResNet {
   const float *w,*b;if(!tensor(name+".weight",(std::size_t)ni*no,w)||!tensor(name+".bias",no,b)||x.size()!=(std::size_t)ni)return false;
   y.resize(no);for(int o=0;o<no;o++){float s=b[o];for(int i=0;i<ni;i++)s+=w[(std::size_t)o*ni+i]*x[i];y[o]=s;}return true;
  }
- bool infer(const B& b,const std::vector<M>& moves,std::vector<double>& priors,double& value)const{
+ bool infer(const B& b,const std::vector<M>& moves,std::vector<double>& priors,double& value,std::vector<double>* rawPriors=nullptr)const{
   std::vector<float>x(13*64,0);for(int sq=0;sq<64;sq++)if(b.a[sq]){int plane=(b.a[sq]>0?0:6)+std::abs(b.a[sq])-1;x[(std::size_t)plane*64+sq]=1.0f;}for(int sq=0;sq<64;sq++)x[12*64+sq]=(float)b.side;
   std::vector<float> y;if(!conv(x,13,64,3,"stem.0",y)||!bn_relu(y,"stem.1"))return false;x.swap(y);
   for(int block=0;block<4;block++){std::vector<float> residual=x,a,c;std::string pre="tower."+std::to_string(block)+".";if(!conv(x,64,64,3,pre+"conv1",a)||!bn_relu(a,pre+"bn1")||!conv(a,64,64,3,pre+"conv2",c))return false;
@@ -126,7 +126,7 @@ struct ZeroResNet {
   if(!conv(x,64,1,1,"value_conv",y))return false;for(float& z:y)z=std::max(0.0f,z);
   std::vector<float> valueInput=y,hidden,out;if(!linear(valueInput,64,64,"value_fc",hidden))return false;for(float& z:hidden)z=std::max(0.0f,z);if(!linear(hidden,64,3,"value_out",out))return false;
   float vmax=*std::max_element(out.begin(),out.end()),den=0;for(float& z:out){z=std::exp(z-vmax);den+=z;}if(!(den>0))return false;value=(out[2]-out[0])/den;
-  double mx=-1e100;for(M m:moves)mx=std::max(mx,(double)logits[m.f*64+m.t]);priors.resize(moves.size());double total=0;for(std::size_t i=0;i<moves.size();i++){priors[i]=std::exp(((double)logits[moves[i].f*64+moves[i].t]-mx)/2.0);total+=priors[i];}if(!(total>0)||!std::isfinite(total)){double p=moves.empty()?0:1.0/moves.size();for(double& z:priors)z=p;}else for(double& z:priors)z/=total;for(double& z:priors)z=0.90*z+0.10/(double)moves.size();return true;
+  double mx=-1e100;for(M m:moves)mx=std::max(mx,(double)logits[m.f*64+m.t]);priors.resize(moves.size());double total=0;for(std::size_t i=0;i<moves.size();i++){priors[i]=std::exp(((double)logits[moves[i].f*64+moves[i].t]-mx)/2.0);total+=priors[i];}if(!(total>0)||!std::isfinite(total)){double p=moves.empty()?0:1.0/moves.size();for(double& z:priors)z=p;}else for(double& z:priors)z/=total;if(rawPriors)*rawPriors=priors;for(double& z:priors)z=0.90*z+0.10/(double)moves.size();return true;
  }
 };
 
@@ -153,8 +153,8 @@ struct Net{
   (void)f; std::cerr<<"Zero was built without ONNX Runtime support"<<std::endl; return false;
 #endif
  }
- bool evaluate(const B& b,const std::vector<M>& moves,std::vector<double>& priors,double& value)const{
-  if(resnet&&resnet->infer(b,moves,priors,value))return true;
+ bool evaluate(const B& b,const std::vector<M>& moves,std::vector<double>& priors,double& value,std::vector<double>* rawPriors=nullptr)const{
+  if(resnet&&resnet->infer(b,moves,priors,value,rawPriors))return true;
 #ifdef ZERO_USE_ONNX
   if(ortSession){
    std::array<float,768> board{}; for(int sq=0;sq<64;sq++)if(b.a[sq]){int plane=(b.a[sq]>0?0:6)+std::abs(b.a[sq])-1;board[plane*64+sq]=1.0f;}
@@ -171,12 +171,12 @@ struct Net{
    double mx=-1e100;for(M m:moves)mx=std::max(mx,double(logits[m.f*64+m.t]));
    double total=0;priors.resize(moves.size());for(std::size_t i=0;i<moves.size();i++){priors[i]=std::exp((double(logits[moves[i].f*64+moves[i].t])-mx)/2.0);total+=priors[i];}
    if(total<=0||!std::isfinite(total)){double p=moves.empty()?0:1.0/moves.size();for(double&x:priors)x=p;}else for(double&x:priors)x/=total;
-   for(double&x:priors)x=0.90*x+0.10/(double)moves.size();
+   if(rawPriors)*rawPriors=priors;for(double&x:priors)x=0.90*x+0.10/(double)moves.size();
    return true;
   }
 #endif
   if(moves.empty()){priors.clear();value=val(b);return true;}
-  auto h=hidden(b);double mx=-1e100;for(M m:moves)mx=std::max(mx,logit(h,m));priors.resize(moves.size());double total=0;for(std::size_t i=0;i<moves.size();i++){priors[i]=std::exp((logit(h,moves[i])-mx)/2.0);total+=priors[i];}if(total<=0||!std::isfinite(total)){for(double&x:priors)x=1.0/moves.size();}else for(double&x:priors)x/=total;for(double&x:priors)x=0.90*x+0.10/(double)moves.size();value=val(b,h);return true;
+  auto h=hidden(b);double mx=-1e100;for(M m:moves)mx=std::max(mx,logit(h,m));priors.resize(moves.size());double total=0;for(std::size_t i=0;i<moves.size();i++){priors[i]=std::exp((logit(h,moves[i])-mx)/2.0);total+=priors[i];}if(total<=0||!std::isfinite(total)){for(double&x:priors)x=1.0/moves.size();}else for(double&x:priors)x/=total;if(rawPriors)*rawPriors=priors;for(double&x:priors)x=0.90*x+0.10/(double)moves.size();value=val(b,h);return true;
  }
  bool load(std::string f){if(f.size()>=6&&f.substr(f.size()-6)==".pb.gz")return load_pb_gz(f);resnet.reset();std::ifstream i(f,std::ios::binary);char h[8];if(!i.read(h,8)||std::string(h,7)!="ZERONN2"||h[7]!=0)return false;i.read((char*)in.data(),sizeof(in));i.read((char*)out.data(),sizeof(out));i.read((char*)outBias.data(),sizeof(outBias));i.read((char*)hiddenBias.data(),sizeof(hiddenBias));i.read((char*)sideBias.data(),sizeof(sideBias));i.read((char*)valueWeight.data(),sizeof(valueWeight));i.read((char*)&valueBias,sizeof(valueBias));return bool(i);}
  void save(std::string f){std::ofstream o(f,std::ios::binary);o.write("ZERONN2",8);o.write((char*)in.data(),sizeof(in));o.write((char*)out.data(),sizeof(out));o.write((char*)outBias.data(),sizeof(outBias));o.write((char*)hiddenBias.data(),sizeof(hiddenBias));o.write((char*)sideBias.data(),sizeof(sideBias));o.write((char*)valueWeight.data(),sizeof(valueWeight));o.write((char*)&valueBias,sizeof(valueBias));}
@@ -340,6 +340,12 @@ int main(int argc,char**argv){using namespace z;if(argc>1&&std::string(argv[1])=
   if(reported<done)report(done);
   if(root.moves.empty()){std::cout<<"bestmove 0000"<<std::endl;continue;}
   int bi=0;for(int i=1;i<(int)root.moves.size();i++)if(root.ev[i]>root.ev[bi])bi=i;
+  std::vector<double> rawPriors,blendedPriors;double rawValue=0;net.evaluate(b,root.moves,blendedPriors,rawValue,&rawPriors);
+  std::vector<int> rawOrder(root.moves.size());for(int i=0;i<(int)rawOrder.size();i++)rawOrder[i]=i;
+  std::sort(rawOrder.begin(),rawOrder.end(),[&](int a,int c){return rawPriors[a]>rawPriors[c];});
+  double rawEntropy=0,rawMax=0;for(double p:rawPriors){if(p>0)rawEntropy-=p*std::log(p);rawMax=std::max(rawMax,p);}
+  std::cout<<"info string raw_policy max "<<rawMax<<" entropy "<<rawEntropy<<" effective_moves "<<std::exp(rawEntropy)<<" value "<<rawValue<<std::endl;
+  for(int k=0;k<std::min(8,(int)rawOrder.size());k++){int i=rawOrder[k];std::cout<<"info string raw_prior "<<mt(root.moves[i])<<" p "<<rawPriors[i]<<std::endl;}
   print_root_stats(root,12);
   std::cout<<"info string PUCT simulations "<<done<<"\n";
   if(requestedDepth>0&&!timed)std::cout<<"info string requested depth "<<requestedDepth<<" mapped to "<<done<<" PUCT simulations\n";
