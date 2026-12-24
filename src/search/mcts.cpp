@@ -1,12 +1,3 @@
-// MCTS nodes, expansion, selection, simulations, and root integration.
-// Compiled into the single engine translation unit by ../amalgamate.py.
-#ifdef USE_LEELA
-namespace LeelaDNN {
-    bool evaluate_position(const Position&, std::vector<float>&, float&);
-    bool enabled();
-}
-#endif
-
 struct MCTSNode {
     MCTSNode* parent = nullptr;
     Move move = 0;
@@ -36,41 +27,6 @@ static float mcts_move_weight(const Position& p, Move m) {
         if (ptype(p.board[f]) == KNIGHT || ptype(p.board[f]) == BISHOP) score += 0.08f;
     }
     return score;
-}
-
-static int mcts_policy_index(Move m) {
-    const int from = mfrom(m), to = mto(m);
-    auto baseMove = [](int a, int b) {
-        const int df = std::abs((a & 7) - (b & 7));
-        const int dr = std::abs((a >> 3) - (b >> 3));
-        return a != b && (df == 0 || dr == 0 || df == dr ||
-            (df == 1 && dr == 2) || (df == 2 && dr == 1));
-    };
-    int base = 0;
-    for (int s = 0; s < from; ++s)
-        for (int t = 0; t < 64; ++t)
-            if (baseMove(s, t)) ++base;
-    for (int t = 0; t < to; ++t)
-        if (baseMove(from, t)) ++base;
-    if (!baseMove(from, to)) return -1;
-
-    if (mtype(m) != PROMO || mpromo(m) == KNIGHT)
-        return base;
-
-    const int pt = mpromo(m);
-    const int promoOrder = pt == QUEEN ? 0 : pt == ROOK ? 1 : pt == BISHOP ? 2 : -1;
-    if (promoOrder < 0) return base;
-
-    int pair = 0;
-    for (int s = 48; s < 56; ++s) {
-        for (int t = 56; t < 64; ++t) {
-            if (std::abs((s & 7) - (t & 7)) > 1) continue;
-            if (s == from && t == to)
-                return 1792 + pair * 3 + promoOrder;
-            ++pair;
-        }
-    }
-    return base;
 }
 
 static void mcts_expand(
@@ -150,7 +106,7 @@ static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMo
     std::deque<MCTSNode> nodeArena;
 
     const i64 began = now_ms();
-    // Root-bandit only: no recursive MCTS tree and no deep PVS leaf searches.
+    // Root-bandit only for this first decoupling step; recursive tree growth follows.
     // Spend at most 2% of optimum time, capped at 100 ms.
     const i64 budget = timeLimited
         ? std::max<i64>(5, std::min<i64>(100, OptimumTime / 50))
@@ -167,7 +123,7 @@ static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMo
         MCTSNode* selected = nullptr;
 
         // Progressive widening applies only at the root. Every legal move stays
-        // in the unexpanded pool and can become an AB candidate later.
+        // in the unexpanded pool and remains eligible for selection.
         if (!root.unexpanded.empty() &&
             (int)root.children.size() < wideningLimit) {
             auto chosen = std::max_element(root.unexpanded.begin(), root.unexpanded.end(),
@@ -319,12 +275,6 @@ void start_search() {
     int mctsBudget = choose_mcts_budget(
         RootPos, rootFeatures, SearchComplexity, OptMCTSSimulations
     );
-#ifdef USE_LEELA
-    // A single CPU Leela inference is relatively expensive; avoid starting the
-    // sidecar when the remaining move budget cannot cover useful tree work.
-    if (LeelaDNN::enabled() && UseTime && OptimumTime < 320)
-        mctsBudget = 0;
-#endif
 
     // Clock-aware mode selection. Pure PVS/Alpha-Beta is the panic mode;
     // PUCT is only a small strategic sidecar when the clock can afford it.
