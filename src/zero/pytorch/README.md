@@ -51,6 +51,31 @@ python src/zero/pytorch/zero_torch.py import-cpp zero.nn --output zero.pth
 The C++ checkpoint contains inference weights, not optimizer state, so
 optimizer momentum/history cannot be recovered.
 
+## Native C++ inference (recommended)
+
+Zero already has a dependency-free C++ inference implementation for its
+native `ZERONN2` checkpoint format. After training a model with PyTorch,
+export it back to the format the normal engine reads:
+
+```bash
+python src/zero/pytorch/zero_torch.py export-cpp zero.pth --output zero.nn
+```
+
+Then build and run the ordinary engine:
+
+```bat
+fullmake-zero.bat
+zero.exe
+```
+
+The engine loads `zero.nn` directly and evaluates the policy and value
+heads inside its own C++ PUCT search. No ONNX Runtime, LibTorch, or other
+inference runtime is required. The exporter preserves the ZERONN2 tensor
+ordering and writes the parameters as little-endian float64 values expected
+by the existing C++ loader.
+
+**Important:** Back up an existing `zero.nn` before exporting over it.
+
 ## Manual ONNX export
 
 ```bash
