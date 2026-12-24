@@ -43,12 +43,15 @@ struct SearchStats {
 };
 
 template <class Move>
+struct Node;
+
+template <class Move>
 struct Edge {
     Move move;
     double prior = 0.0;
     std::size_t visits = 0;
     double value_sum = 0.0;
-    std::unique_ptr<struct Node<Move>> child;
+    std::unique_ptr<Node<Move>> child;
 
     double mean_value() const {
         return visits ? value_sum / static_cast<double>(visits) : 0.0;
@@ -155,7 +158,7 @@ private:
         const double fpu = node.mean_value() - config_.fpu_reduction;
 
         for (auto& edge : node.edges) {
-            const double q = edge.visits ? -edge.mean_value() : fpu;
+            const double q = edge.visits ? edge.mean_value() : fpu;
             const double u = config_.cpuct * edge.prior *
                 std::sqrt(parent_visits + 1.0) /
                 (1.0 + static_cast<double>(edge.visits));
