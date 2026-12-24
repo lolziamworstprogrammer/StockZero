@@ -8,6 +8,7 @@
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <sstream>
 #include <string>
@@ -127,11 +128,13 @@ int selfplay(Net&n,int games,int sims,int threads,const std::string& exportPath=
  const size_t replayLimit=50000,trainBatch=2048;
  std::vector<Rec>replay;replay.reserve(replayLimit);
  std::mt19937 rng(7);int completed=0;std::uint64_t totalPositions=0,totalSimulations=0,decisiveGames=0,drawGames=0;
+ std::atomic<int> finishedGames{0};std::mutex progressMutex;
  auto started=std::chrono::steady_clock::now();
  while(completed<games){
   int wave=std::min(workers,games-completed);
   std::vector<std::vector<Rec>>results(wave);
   std::vector<std::uint64_t>plies(wave,0);std::vector<double>outcomes(wave,0.0);
+  std::cout<<"Starting self-play wave: "<<completed+1<<"-"<<completed+wave<<" / "<<games<<", "<<sims<<" simulations per move"<<std::endl;
   std::vector<std::thread>pool;pool.reserve(wave);
   for(int w=0;w<wave;w++)pool.emplace_back([&,w]{
    std::mt19937 gameRng(0x5A170000u+static_cast<unsigned>(completed+w));
@@ -148,6 +151,7 @@ int selfplay(Net&n,int games,int sims,int threads,const std::string& exportPath=
    }
    if(!finished)draw=true;if(draw)outcome=0;outcomes[w]=outcome;
    for(auto&rec:game)rec.y=rec.b.side==0?outcome:-outcome;
+   int done=++finishedGames;{std::lock_guard<std::mutex> lock(progressMutex);std::cout<<"Self-play game finished "<<done<<"/"<<games<<" ("<<game.size()<<" positions)"<<std::endl;}
   });
   for(auto&t:pool)t.join();for(double result:outcomes){if(result==0.0)drawGames++;else decisiveGames++;}
   std::vector<Rec>fresh;
@@ -168,11 +172,15 @@ int selfplay(Net&n,int games,int sims,int threads,const std::string& exportPath=
     out<<"],"<<char(34)<<"value"<<char(34)<<":"<<rec.y<<"}"<<'\n';
    }
   }
-  if(fresh.size()>=replayLimit)replay.clear();
-  else if(replay.size()+fresh.size()>replayLimit)replay.erase(replay.begin(),replay.begin()+(replay.size()+fresh.size()-replayLimit));
-  for(auto&rec:fresh)replay.push_back(std::move(rec));
-  std::vector<Rec>batch=replay;std::shuffle(batch.begin(),batch.end(),rng);if(batch.size()>trainBatch)batch.resize(trainBatch);
-  TrainStats ts=train(n,batch);n.save("zero.nn");
+  TrainStats ts;
+  std::vector<Rec>batch;
+  if(exportPath.empty()){
+   if(fresh.size()>=replayLimit)replay.clear();
+   else if(replay.size()+fresh.size()>replayLimit)replay.erase(replay.begin(),replay.begin()+(replay.size()+fresh.size()-replayLimit));
+   for(auto&rec:fresh)replay.push_back(std::move(rec));
+   batch=replay;std::shuffle(batch.begin(),batch.end(),rng);if(batch.size()>trainBatch)batch.resize(trainBatch);
+   ts=train(n,batch);n.save("zero.nn");
+  }
   completed+=wave;
   double elapsed=std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count();
   double gps=elapsed>0?completed/elapsed:0,pps=elapsed>0?totalPositions/elapsed:0,sps=elapsed>0?totalSimulations/elapsed:0;
