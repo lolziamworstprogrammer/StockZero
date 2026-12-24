@@ -42,7 +42,7 @@ struct B{
 std::uint64_t perft(B b,int depth){if(depth==0)return 1;std::uint64_t n=0;for(M m:b.legal()){B x=b;x.play(m);n+=perft(x,depth-1);}return n;}
 void display(const B&b){for(int r=7;r>=0;r--){std::cout<<r+1<<" ";for(int f=0;f<8;f++){int p=b.a[r*8+f];char ch=p? " pnbrqk"[std::abs(p)]:'.';if(p<0)ch=char(std::toupper(ch));std::cout<<ch<<" ";}std::cout<<"\n";}std::cout<<"  a b c d e f g h\n";std::cout<<"Side: "<<(b.side?"black":"white")<<"  Castling: ";if(!b.cr)std::cout<<"-";else{if(b.cr&1)std::cout<<"K";if(b.cr&2)std::cout<<"Q";if(b.cr&4)std::cout<<"k";if(b.cr&8)std::cout<<"q";}std::cout<<"  EP: "<<(b.ep<0?"-":std::string(1,char('a'+b.ep%8))+char('1'+b.ep/8))<<"\n";}
 struct Net{
- static constexpr int H=32;
+ static constexpr int H=16;
  using Hidden=std::array<double,H>;
  std::array<double,768*H>in{};std::array<double,4096*H>out{};std::array<double,4096>outBias{};
  std::array<double,H>hiddenBias{},valueWeight{};std::array<double,2*H>sideBias{};double valueBias=0;
