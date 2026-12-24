@@ -1,0 +1,14 @@
+CXX ?= g++
+CXXFLAGS ?= -O3 -std=c++17 -DNDEBUG -Wall -Wextra -pedantic -march=native
+ifeq ($(OS),Windows_NT)
+EXE=.exe
+endif
+.PHONY: zero zero-train clean
+zero: zero$(EXE)
+zero$(EXE): src/zero/zero.cpp
+	$(CXX) $(CXXFLAGS) $< -o $@
+zero-train: zero-train$(EXE)
+zero-train$(EXE): src/zero/zero.cpp
+	$(CXX) $(CXXFLAGS) $< -o $@
+clean:
+	rm -f zero zero.exe zero-train zero-train.exe zero.nn
