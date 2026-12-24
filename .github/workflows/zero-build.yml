@@ -21,6 +21,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Compile independent Zero
         run: g++ -std=c++17 -O2 -Wall -Wextra -pedantic src/zero/zero.cpp -o zero
+      - name: Verify legal move generation
+        run: test "$(./zero --perft 3)" = "8902"
       - name: UCI smoke test
         run: |
           printf 'uci\nisready\nposition startpos\ngo depth 1\nquit\n' | ./zero > zero-smoke.txt
