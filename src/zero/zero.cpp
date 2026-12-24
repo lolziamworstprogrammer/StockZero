@@ -46,6 +46,25 @@ struct Search{Net&net;int sims;std::mt19937 rng{0x5A17u};double visit(B b,N&n){i
  B next=b;next.play(n.moves[bi]);if(!n.child[bi])n.child[bi]=std::make_unique<N>();double v=-visit(next,*n.child[bi]);n.ev[bi]++;n.es[bi]+=v;n.visits++;n.sum+=v;return v;}
  void run(B b,N&root){for(int i=0;i<sims;i++)visit(b,root);}};
 std::vector<M> principal_variation(B b,N&root,int first=-1,int limit=16){std::vector<M>pv;N*n=&root;for(int ply=0;ply<limit&&n&&!n->moves.empty();ply++){int bi=-1;if(ply==0&&first>=0)bi=first;else for(int i=0;i<(int)n->moves.size();i++)if(bi<0||n->ev[i]>n->ev[bi])bi=i;if(bi<0||n->ev[bi]==0)break;M m=n->moves[bi];pv.push_back(m);b.play(m);n=n->child[bi].get();}return pv;}
+void print_root_stats(const N&root,int limit=12){
+ std::vector<int>order(root.moves.size());
+ for(int i=0;i<(int)order.size();i++)order[i]=i;
+ std::sort(order.begin(),order.end(),[&](int a,int b){
+  if(root.ev[a]!=root.ev[b])return root.ev[a]>root.ev[b];
+  return root.prior[a]>root.prior[b];
+ });
+ std::cout<<"info string rootstats moves "<<root.moves.size()<<" total_visits "<<root.visits<<std::endl;
+ int count=std::min(limit,(int)order.size());
+ for(int k=0;k<count;k++){
+  int i=order[k];
+  double q=root.ev[i]?root.es[i]/root.ev[i]:(root.sum/(root.visits+1.0)-.2);
+  double u=1.5*root.prior[i]*std::sqrt(root.visits+1.0)/(1+root.ev[i]);
+  std::cout<<"info string root "<<mt(root.moves[i])
+           <<" visits "<<root.ev[i]
+           <<" prior "<<root.prior[i]
+           <<" Q "<<q<<" U "<<u<<std::endl;
+ }
+}
 M parse(B&b,std::string s){if(s.size()<4)return {};int f=(s[1]-'1')*8+s[0]-'a',t=(s[3]-'1')*8+s[2]-'a',p=0;if(s.size()>4){char c=std::tolower(s[4]);p=c=='n'?2:c=='b'?3:c=='r'?4:c=='q'?5:0;}for(M m:b.legal())if(m.f==f&&m.t==t&&(!p||p==m.p))return m;return {};}
 std::string choose(B b,Net&net,int sims){N root;Search s{net,sims};s.run(b,root);if(root.moves.empty())return "0000";int bi=0;for(int i=1;i<(int)root.moves.size();i++)if(root.ev[i]>root.ev[bi])bi=i;return mt(root.moves[bi]);}
 struct Rec{B b;std::vector<M>m;std::vector<double>t;double y;};
