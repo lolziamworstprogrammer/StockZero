@@ -1,0 +1,31 @@
+name: Zero standalone build
+on:
+  push:
+    branches: [zero]
+    paths:
+      - "src/zero/**"
+      - "Makefile.zero"
+      - "fullmake-zero*.bat"
+      - ".github/workflows/zero-build.yml"
+  pull_request:
+    branches: [zero]
+    paths:
+      - "src/zero/**"
+      - "Makefile.zero"
+      - ".github/workflows/zero-build.yml"
+  workflow_dispatch:
+jobs:
+  build-zero:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile independent Zero
+        run: g++ -std=c++17 -O2 -Wall -Wextra -pedantic src/zero/zero.cpp -o zero
+      - name: UCI smoke test
+        run: |
+          printf 'uci\nisready\nposition startpos\ngo depth 1\nquit\n' | ./zero > zero-smoke.txt
+          grep -q 'id name Zero Independent PUCT' zero-smoke.txt
+          grep -q 'readyok' zero-smoke.txt
+          grep -q '^bestmove ' zero-smoke.txt
+      - name: Compile self-play trainer
+        run: g++ -std=c++17 -O2 -Wall -Wextra -pedantic src/zero/zero.cpp -o zero-train
