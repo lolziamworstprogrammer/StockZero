@@ -1,0 +1,22 @@
+syntax = "proto3";
+
+package zero.checkpoint;
+
+// A tensor's raw_data is the contiguous CPU byte representation of dtype.
+message Tensor {
+  string name = 1;
+  string dtype = 2;
+  repeated uint32 shape = 3;
+  bytes raw_data = 4;
+}
+
+// Zero's own portable checkpoint; this is not the Leela Chess Zero schema.
+message Checkpoint {
+  uint32 format_version = 1;
+  string architecture = 2;
+  uint32 channels = 3;
+  uint32 residual_blocks = 4;
+  uint32 input_planes = 5;
+  uint64 training_step = 6;
+  repeated Tensor tensors = 7;
+}
