@@ -17,7 +17,7 @@ if not exist "%ONNXRUNTIME_DIR%\lib\onnxruntime.lib" (
   echo Could not find onnxruntime.lib under "%ONNXRUNTIME_DIR%\lib"
   exit /b 1
 )
-g++ -O3 -std=c++17 -DNDEBUG -Wall -Wextra -pedantic -march=native -pthread -DZERO_USE_ONNX -I"%ONNXRUNTIME_DIR%\include" src/zero/zero.cpp -L"%ONNXRUNTIME_DIR%\lib" -lonnxruntime -o zero-onnx.exe
+g++ -O3 -std=c++17 -DNDEBUG -Wall -Wextra -pedantic -march=native -pthread -DZERO_USE_ONNX -I"%ONNXRUNTIME_DIR%\include" src/zero/zero.cpp -L"%ONNXRUNTIME_DIR%\lib" -lonnxruntime -lz -o zero-onnx.exe
 if errorlevel 1 (echo ONNX build failed & exit /b 1)
 copy /Y "%ONNXRUNTIME_DIR%\lib\onnxruntime.dll" onnxruntime.dll >nul
 if errorlevel 1 echo Warning: copy onnxruntime.dll manually beside zero-onnx.exe or add its folder to PATH.
