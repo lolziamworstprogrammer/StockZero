@@ -127,3 +127,34 @@ ONNX export alone does not make the default executable load ONNX; the engine
 must be built with ONNX Runtime support. Measure playing strength with matches:
 lower training loss or successful export does not by itself prove the engine
 has become stronger.
+
+
+## Small Leela-inspired ResNet (new training path)
+
+The experimental residual model is in `zero_resnet.py`. Its initial
+configuration is deliberately modest:
+
+- 13 input planes: 12 absolute-color piece planes plus a side-to-move plane.
+- 64 convolution channels and 4 residual blocks.
+- A policy head producing 4096 from-to logits, masked to legal moves during
+  training.
+- A three-class value head: loss, draw, win.
+
+Generate training positions with the current independent C++ Zero self-play
+exporter, then train the ResNet:
+
+```bat
+zero.exe --selfplay-export 100 128 8 zero-selfplay.jsonl
+python src/zero/pytorch/zero_resnet.py train zero-selfplay.jsonl --output zero-resnet.pth --epochs 5 --batch-size 32
+```
+
+Training resumes from `zero-resnet.pth` when that checkpoint exists. Add
+`--fresh` to start a new model. The trainer automatically uses CUDA when
+PyTorch detects a CUDA device; use `--device cpu` to force CPU training.
+
+**Integration status:** this is the new PyTorch training architecture, not yet
+the model loaded by the C++ engine. The current C++ executable still uses its
+existing small native network for inference and self-play generation. A
+matching dependency-free C++ ResNet inference loader and checkpoint exporter
+must be added and tested before `zero-resnet.pth` can drive PUCT search.
+Stock remains a separate Alpha-Beta engine.
