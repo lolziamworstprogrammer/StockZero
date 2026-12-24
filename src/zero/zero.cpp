@@ -126,7 +126,7 @@ struct ZeroResNet {
   if(!conv(x,64,1,1,"value_conv",y))return false;for(float& z:y)z=std::max(0.0f,z);
   std::vector<float> valueInput=y,hidden,out;if(!linear(valueInput,64,64,"value_fc",hidden))return false;for(float& z:hidden)z=std::max(0.0f,z);if(!linear(hidden,64,3,"value_out",out))return false;
   float vmax=*std::max_element(out.begin(),out.end()),den=0;for(float& z:out){z=std::exp(z-vmax);den+=z;}if(!(den>0))return false;value=(out[2]-out[0])/den;
-  double mx=-1e100;for(M m:moves)mx=std::max(mx,(double)logits[m.f*64+m.t]);priors.resize(moves.size());double total=0;for(std::size_t i=0;i<moves.size();i++){priors[i]=std::exp((double)logits[moves[i].f*64+moves[i].t]-mx);total+=priors[i];}if(!(total>0)||!std::isfinite(total)){double p=moves.empty()?0:1.0/moves.size();for(double& z:priors)z=p;}else for(double& z:priors)z/=total;return true;
+  double mx=-1e100;for(M m:moves)mx=std::max(mx,(double)logits[m.f*64+m.t]);priors.resize(moves.size());double total=0;for(std::size_t i=0;i<moves.size();i++){priors[i]=std::exp(((double)logits[moves[i].f*64+moves[i].t]-mx)/2.0);total+=priors[i];}if(!(total>0)||!std::isfinite(total)){double p=moves.empty()?0:1.0/moves.size();for(double& z:priors)z=p;}else for(double& z:priors)z/=total;for(double& z:priors)z=0.90*z+0.10/(double)moves.size();return true;
  }
 };
 
@@ -169,13 +169,14 @@ struct Net{
    auto outputs=ortSession->Run(Ort::RunOptions{nullptr},inputNames,inputs.data(),inputs.size(),outputNames,2);
    const float* logits=outputs[0].GetTensorData<float>(); value=outputs[1].GetTensorData<float>()[0];
    double mx=-1e100;for(M m:moves)mx=std::max(mx,double(logits[m.f*64+m.t]));
-   double total=0;priors.resize(moves.size());for(std::size_t i=0;i<moves.size();i++){priors[i]=std::exp(double(logits[moves[i].f*64+moves[i].t])-mx);total+=priors[i];}
+   double total=0;priors.resize(moves.size());for(std::size_t i=0;i<moves.size();i++){priors[i]=std::exp((double(logits[moves[i].f*64+moves[i].t])-mx)/2.0);total+=priors[i];}
    if(total<=0||!std::isfinite(total)){double p=moves.empty()?0:1.0/moves.size();for(double&x:priors)x=p;}else for(double&x:priors)x/=total;
+   for(double&x:priors)x=0.90*x+0.10/(double)moves.size();
    return true;
   }
 #endif
   if(moves.empty()){priors.clear();value=val(b);return true;}
-  auto h=hidden(b);double mx=-1e100;for(M m:moves)mx=std::max(mx,logit(h,m));priors.resize(moves.size());double total=0;for(std::size_t i=0;i<moves.size();i++){priors[i]=std::exp(logit(h,moves[i])-mx);total+=priors[i];}if(total<=0||!std::isfinite(total)){for(double&x:priors)x=1.0/moves.size();}else for(double&x:priors)x/=total;value=val(b,h);return true;
+  auto h=hidden(b);double mx=-1e100;for(M m:moves)mx=std::max(mx,logit(h,m));priors.resize(moves.size());double total=0;for(std::size_t i=0;i<moves.size();i++){priors[i]=std::exp((logit(h,moves[i])-mx)/2.0);total+=priors[i];}if(total<=0||!std::isfinite(total)){for(double&x:priors)x=1.0/moves.size();}else for(double&x:priors)x/=total;for(double&x:priors)x=0.90*x+0.10/(double)moves.size();value=val(b,h);return true;
  }
  bool load(std::string f){if(f.size()>=6&&f.substr(f.size()-6)==".pb.gz")return load_pb_gz(f);resnet.reset();std::ifstream i(f,std::ios::binary);char h[8];if(!i.read(h,8)||std::string(h,7)!="ZERONN2"||h[7]!=0)return false;i.read((char*)in.data(),sizeof(in));i.read((char*)out.data(),sizeof(out));i.read((char*)outBias.data(),sizeof(outBias));i.read((char*)hiddenBias.data(),sizeof(hiddenBias));i.read((char*)sideBias.data(),sizeof(sideBias));i.read((char*)valueWeight.data(),sizeof(valueWeight));i.read((char*)&valueBias,sizeof(valueBias));return bool(i);}
  void save(std::string f){std::ofstream o(f,std::ios::binary);o.write("ZERONN2",8);o.write((char*)in.data(),sizeof(in));o.write((char*)out.data(),sizeof(out));o.write((char*)outBias.data(),sizeof(outBias));o.write((char*)hiddenBias.data(),sizeof(hiddenBias));o.write((char*)sideBias.data(),sizeof(sideBias));o.write((char*)valueWeight.data(),sizeof(valueWeight));o.write((char*)&valueBias,sizeof(valueBias));}
@@ -228,7 +229,14 @@ int selfplay(Net&n,int games,int sims,int threads,const std::string& exportPath=
    std::mt19937 gameRng(0x5A170000u+static_cast<unsigned>(completed+w));
    B b=B::start();auto&game=results[w];std::vector<std::string>history{b.key()};double outcome=0;bool draw=false,finished=false;
    for(int ply=0;ply<120;ply++){
-    N root;Search search{n,sims};search.rng.seed(gameRng());search.run(b,root);
+    N root;Search search{n,sims};search.rng.seed(gameRng());
+    search.visit(b,root);
+    if(!root.moves.empty()){
+     std::gamma_distribution<double> gamma(0.30,1.0);std::vector<double> noise(root.prior.size());double noiseSum=0;
+     for(double& x:noise){x=gamma(gameRng);noiseSum+=x;}
+     if(noiseSum>0)for(std::size_t i=0;i<root.prior.size();i++)root.prior[i]=0.75*root.prior[i]+0.25*(noise[i]/noiseSum);
+    }
+    for(int sim=1;sim<sims;sim++)search.visit(b,root);
     if(root.moves.empty()){if(b.check(b.side))outcome=b.side==0?-1.0:1.0;else draw=true;finished=true;break;}
     Rec rec;rec.b=b;rec.m=root.moves;rec.t.resize(rec.m.size());double sum=0;
     for(int i=0;i<(int)rec.m.size();i++){rec.t[i]=root.ev[i];sum+=rec.t[i];}
