@@ -152,11 +152,10 @@ Training resumes from `zero-resnet.pth` when that checkpoint exists. Add
 `--fresh` to start a new model. The trainer automatically uses CUDA when
 PyTorch detects a CUDA device; use `--device cpu` to force CPU training.
 
-**Integration status:** this is the new PyTorch training architecture, not yet
-the model loaded by the C++ engine. The current C++ executable still uses its
-existing small native network for inference and self-play generation. A
-matching dependency-free C++ ResNet inference loader and checkpoint exporter
-must be added and tested before `zero-resnet.pth` can drive PUCT search.
+**Integration status:** the native C++ engine can now load the exported
+`zero-resnet.pb.gz` directly for PUCT inference. See the protobuf/gzip section
+below. The `.pth` file itself is still not read by C++; convert it to `.pb.gz`
+first.
 Stock remains a separate Alpha-Beta engine.
 
 
@@ -191,6 +190,9 @@ not recreate AdamW optimizer state. Keep the original `.pth` when training
 will be resumed.
 
 **Compatibility:** `zero-resnet.pb.gz` is Zero's own protobuf format. It is
-not a Leela Chess Zero network file and cannot be loaded by Lc0. The C++ engine
-does not yet load this ResNet checkpoint; native C++ ResNet inference remains
-the next integration task.
+not a Leela Chess Zero network file and cannot be loaded by Lc0. Zero's native
+C++ reader supports the current 13-plane, 64-channel, 4-block architecture.
+It uses zlib for gzip decompression; install the MSYS2 UCRT64 zlib package and
+build with `fullmake-zero.bat`. The engine tries `zero-resnet.pb.gz` at startup,
+then falls back to legacy `zero.nn`. The first C++ implementation is CPU-only
+and still needs numerical parity testing against PyTorch.
