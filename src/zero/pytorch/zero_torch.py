@@ -9,9 +9,12 @@ from __future__ import annotations
 import argparse
 import pathlib
 import struct
+import json
+import random
 import sys
 import torch
 from torch import nn
+import torch.nn.functional as F
 
 H = 16
 MAGIC = b"ZERONN2\0"
@@ -106,6 +109,81 @@ def export_onnx(path: pathlib.Path, model: ZeroNet):
     )
     print(f"Exported ONNX model to {path}")
 
+
+def load_selfplay(path: pathlib.Path):
+    boards, sides, materials, moves, policies, values = [], [], [], [], [], []
+    with path.open("r", encoding="utf-8") as stream:
+        for line_no, line in enumerate(stream, 1):
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            pieces, legal, target = row["board"], row["moves"], row["policy"]
+            if len(pieces) != 64 or not legal or len(legal) != len(target):
+                raise ValueError(f"Invalid self-play record on line {line_no}")
+            feature = [0.0] * 768
+            for square, piece in enumerate(pieces):
+                if piece:
+                    plane = (0 if piece > 0 else 6) + abs(piece) - 1
+                    feature[plane * 64 + square] = 1.0
+            boards.append(feature)
+            sides.append(int(row["side"]))
+            materials.append(float(row["material"]))
+            moves.append([int(x) for x in legal])
+            policies.append([float(x) for x in target])
+            values.append(float(row["value"]))
+    if not boards:
+        raise ValueError("Dataset contains no training positions")
+    return (torch.tensor(boards, dtype=torch.float32),
+            torch.tensor(sides, dtype=torch.long),
+            torch.tensor(materials, dtype=torch.float32),
+            moves, policies, torch.tensor(values, dtype=torch.float32))
+
+
+def train_model(dataset: pathlib.Path, output: pathlib.Path, epochs: int,
+                batch_size: int, learning_rate: float):
+    boards, sides, materials, legal_moves, policy_targets, values = load_selfplay(dataset)
+    model = ZeroNet()
+    optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, weight_decay=1e-5)
+    step = 0
+    if output.exists():
+        step = load_checkpoint(output, model, optimizer)
+        print(f"Resuming {output} at step {step}")
+    count = boards.shape[0]
+    order = list(range(count))
+    for epoch in range(1, epochs + 1):
+        random.shuffle(order)
+        model.train()
+        policy_total = value_total = 0.0
+        optimizer.zero_grad(set_to_none=True)
+        pending = 0
+        for index in order:
+            logits, prediction = model(boards[index:index+1], sides[index:index+1],
+                                       materials[index:index+1])
+            legal = torch.tensor(legal_moves[index], dtype=torch.long)
+            target = torch.tensor(policy_targets[index], dtype=torch.float32)
+            selected = logits[0].index_select(0, legal)
+            policy_loss = -(target * F.log_softmax(selected, dim=0)).sum()
+            value_loss = F.mse_loss(prediction[0], values[index])
+            ((policy_loss + value_loss) / batch_size).backward()
+            policy_total += float(policy_loss.detach())
+            value_total += float(value_loss.detach())
+            pending += 1
+            if pending == batch_size:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                optimizer.step()
+                optimizer.zero_grad(set_to_none=True)
+                step += 1
+                pending = 0
+        if pending:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+            step += 1
+        save_checkpoint(output, model, optimizer, step)
+        print(f"epoch {epoch}/{epochs} positions {count} policy_loss {policy_total/count:.6f} "
+              f"value_loss {value_total/count:.6f} steps {step} saved {output}")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Zero PyTorch model tools")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -114,6 +192,12 @@ def main():
     imp = sub.add_parser("import-cpp", help="import an existing ZERONN2 zero.nn")
     imp.add_argument("input", nargs="?", default="zero.nn")
     imp.add_argument("--output", default="zero.pth")
+    tr = sub.add_parser("train", help="train from exported Zero self-play JSONL")
+    tr.add_argument("dataset", nargs="?", default="zero-selfplay.jsonl")
+    tr.add_argument("--output", default="zero.pth")
+    tr.add_argument("--epochs", type=int, default=5)
+    tr.add_argument("--batch-size", type=int, default=128)
+    tr.add_argument("--lr", type=float, default=0.001)
     exp = sub.add_parser("export", help="export a .pth checkpoint to ONNX")
     exp.add_argument("input", nargs="?", default="zero.pth")
     exp.add_argument("--output", default="zero.onnx")
@@ -126,6 +210,9 @@ def main():
         import_cpp(pathlib.Path(args.input), model)
         save_checkpoint(pathlib.Path(args.output), model)
         print(f"Saved PyTorch checkpoint: {args.output}")
+    elif args.command == "train":
+        train_model(pathlib.Path(args.dataset), pathlib.Path(args.output),
+                    max(1, args.epochs), max(1, args.batch_size), args.lr)
     elif args.command == "export":
         load_checkpoint(pathlib.Path(args.input), model)
         export_onnx(pathlib.Path(args.output), model)
