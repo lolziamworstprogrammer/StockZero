@@ -25,6 +25,33 @@
 #endif
 namespace z {
 
+struct M{int f=-1,t=-1,p=0;bool ep=false,cs=false;};
+std::string mt(M m){std::string s; s+=char('a'+m.f%8);s+=char('1'+m.f/8);s+=char('a'+m.t%8);s+=char('1'+m.t/8);if(m.p)s+=char(std::tolower(" pnbrqk"[m.p]));return s;}
+struct B{
+ std::array<int,64>a{};int side=0,cr=15,ep=-1,half=0,full=1,k[2]={4,60};
+ bool atk(int s,int c)const{int f=s%8,r=s/8,dr=c==0?1:-1;for(int df:{-1,1}){int x=f+df,y=r-dr;if(x>=0&&x<8&&y>=0&&y<8&&a[y*8+x]==(c==0?1:-1))return true;}
+ int kf[]={1,2,2,1,-1,-2,-2,-1},kr[]={2,1,-1,-2,-2,-1,1,2};for(int i=0;i<8;i++){int x=f+kf[i],y=r+kr[i];if(x>=0&&x<8&&y>=0&&y<8&&a[y*8+x]==(c==0?2:-2))return true;}
+ for(int df=-1;df<=1;df++)for(int dy=-1;dy<=1;dy++)if(df||dy){int x=f+df,y=r+dy;if(x>=0&&x<8&&y>=0&&y<8&&a[y*8+x]==(c==0?6:-6))return true;}
+ int d[8][2]={{1,0},{-1,0},{0,1},{0,-1},{1,1},{1,-1},{-1,1},{-1,-1}};for(int i=0;i<8;i++){int x=f+d[i][0],y=r+d[i][1],n=1;while(x>=0&&x<8&&y>=0&&y<8){int p=a[y*8+x];if(p){if((p>0?0:1)==c){int q=std::abs(p);if(q==5||(q==6&&n==1)||(i<4&&q==4)||(i>=4&&q==3))return true;}break;}x+=d[i][0];y+=d[i][1];n++;}}return false;}
+ bool check(int c)const{return atk(k[c],1-c);}
+ void play(M m){int p=a[m.f],cap=m.ep?a[m.t+(side==0?-8:8)]:a[m.t];a[m.f]=0;if(m.ep)a[m.t+(side==0?-8:8)]=0;a[m.t]=m.p?(side==0?m.p:-m.p):p;if(std::abs(p)==6)k[side]=m.t;
+ if(m.cs){if(m.t==6){a[5]=a[7];a[7]=0;}if(m.t==2){a[3]=a[0];a[0]=0;}if(m.t==62){a[61]=a[63];a[63]=0;}if(m.t==58){a[59]=a[56];a[56]=0;}}
+ if(p==6)cr&=~3;if(p==-6)cr&=~12;if(m.f==0||m.t==0)cr&=~2;if(m.f==7||m.t==7)cr&=~1;if(m.f==56||m.t==56)cr&=~8;if(m.f==63||m.t==63)cr&=~4;
+ ep=std::abs(p)==1&&std::abs(m.t-m.f)==16?(m.t+m.f)/2:-1;half=(std::abs(p)==1||cap)?0:half+1;if(side)full++;side=1-side;}
+ std::vector<M> legal()const{std::vector<M>v;auto add=[&](int f,int t,int p=0,bool e=false,bool c=false){v.push_back({f,t,p,e,c});};
+ for(int s=0;s<64;s++){int p=a[s];if(!p||(p>0?0:1)!=side)continue;int f=s%8,r=s/8,q=std::abs(p),d=side==0?1:-1;
+ if(q==1){int y=r+d;if(y>=0&&y<8&&!a[y*8+f]){if(y==0||y==7)for(int x=2;x<=5;x++)add(s,y*8+f,x);else add(s,y*8+f);if((side==0?r==1:r==6)&&!a[(r+2*d)*8+f])add(s,(r+2*d)*8+f);}
+ for(int df:{-1,1}){int x=f+df;if(x<0||x>7||y<0||y>7)continue;int t=y*8+x;if(a[t]&&(a[t]>0?0:1)!=side){if(y==0||y==7)for(int z=2;z<=5;z++)add(s,t,z);else add(s,t);}else if(t==ep)add(s,t,0,true);}}
+ else if(q==2){int ds[]={17,15,10,6,-6,-10,-15,-17};for(int x:ds){int t=s+x;if(t>=0&&t<64&&std::abs(t%8-f)<=2&&(!a[t]||(a[t]>0?0:1)!=side))add(s,t);}}
+ else{int ds[8][2]={{1,0},{-1,0},{0,1},{0,-1},{1,1},{1,-1},{-1,1},{-1,-1}};int lo=q==3?4:0,hi=q==4?4:8;for(int i=lo;i<hi;i++){int x=f+ds[i][0],y=r+ds[i][1];while(x>=0&&x<8&&y>=0&&y<8){int t=y*8+x;if(!a[t])add(s,t);else{if((a[t]>0?0:1)!=side)add(s,t);break;}if(q==6)break;x+=ds[i][0];y+=ds[i][1];}}
+ if(q==6&&!check(side)){if(side==0&&s==4){if((cr&1)&&!a[5]&&!a[6]&&!atk(5,1)&&!atk(6,1))add(s,6,0,false,true);if((cr&2)&&!a[1]&&!a[2]&&!a[3]&&!atk(3,1)&&!atk(2,1))add(s,2,0,false,true);}if(side==1&&s==60){if((cr&4)&&!a[61]&&!a[62]&&!atk(61,0)&&!atk(62,0))add(s,62,0,false,true);if((cr&8)&&!a[57]&&!a[58]&&!a[59]&&!atk(59,0)&&!atk(58,0))add(s,58,0,false,true);}}}}
+ std::vector<M>out;for(M m:v){B n=*this;n.play(m);if(!n.check(side))out.push_back(m);}return out;}
+ bool fen(std::string s){std::istringstream in(s);std::string pl,t,c,e;if(!(in>>pl>>t>>c>>e>>half>>full))return false;a.fill(0);int r=7,f=0;for(char x:pl){if(x=='/'){r--;f=0;}else if(std::isdigit(x))f+=x-'0';else{std::string pcs=" pnbrqk";int q=pcs.find(char(std::tolower(x)));if(q<1||r<0||f>7)return false;a[r*8+f]=std::isupper(x)?q:-q;if(q==6)k[std::isupper(x)?0:1]=r*8+f;f++;}}side=t=="w"?0:1;cr=(c.find('K')!=std::string::npos?1:0)|(c.find('Q')!=std::string::npos?2:0)|(c.find('k')!=std::string::npos?4:0)|(c.find('q')!=std::string::npos?8:0);ep=e=="-"?-1:(e[1]-'1')*8+e[0]-'a';return true;}
+ static B start(){B b;b.fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");return b;}
+ std::string key()const{std::string s;s.reserve(67);for(int p:a)s.push_back(char(p+6));s.push_back(char(side));s.push_back(char(cr));s.push_back(char(ep+1));return s;}
+};
+std::uint64_t perft(B b,int depth){if(depth==0)return 1;std::uint64_t n=0;for(M m:b.legal()){B x=b;x.play(m);n+=perft(x,depth-1);}return n;}
+void display(const B&b){for(int r=7;r>=0;r--){std::cout<<r+1<<" ";for(int f=0;f<8;f++){int p=b.a[r*8+f];char ch=p? " pnbrqk"[std::abs(p)]:'.';if(p<0)ch=char(std::toupper(ch));std::cout<<ch<<" ";}std::cout<<"\n";}std::cout<<"  a b c d e f g h\n";std::cout<<"Side: "<<(b.side?"black":"white")<<"  Castling: ";if(!b.cr)std::cout<<"-";else{if(b.cr&1)std::cout<<"K";if(b.cr&2)std::cout<<"Q";if(b.cr&4)std::cout<<"k";if(b.cr&8)std::cout<<"q";}std::cout<<"  EP: "<<(b.ep<0?"-":std::string(1,char('a'+b.ep%8))+char('1'+b.ep/8))<<"\n";}
 struct PbTensor { std::vector<std::uint32_t> shape; std::vector<float> data; };
 static bool pb_varint(const std::string& s,std::size_t& p,std::uint64_t& v){v=0;int shift=0;while(p<s.size()&&shift<64){unsigned char c=(unsigned char)s[p++];v|=std::uint64_t(c&127)<<shift;if(!(c&128))return true;shift+=7;}return false;}
 static bool pb_bytes(const std::string& s,std::size_t& p,std::string& out){std::uint64_t n;if(!pb_varint(s,p,n)||n>s.size()-p)return false;out.assign(s.data()+p,(std::size_t)n);p+=(std::size_t)n;return true;}
@@ -102,33 +129,6 @@ struct ZeroResNet {
  }
 };
 
-struct M{int f=-1,t=-1,p=0;bool ep=false,cs=false;};
-std::string mt(M m){std::string s; s+=char('a'+m.f%8);s+=char('1'+m.f/8);s+=char('a'+m.t%8);s+=char('1'+m.t/8);if(m.p)s+=char(std::tolower(" pnbrqk"[m.p]));return s;}
-struct B{
- std::array<int,64>a{};int side=0,cr=15,ep=-1,half=0,full=1,k[2]={4,60};
- bool atk(int s,int c)const{int f=s%8,r=s/8,dr=c==0?1:-1;for(int df:{-1,1}){int x=f+df,y=r-dr;if(x>=0&&x<8&&y>=0&&y<8&&a[y*8+x]==(c==0?1:-1))return true;}
- int kf[]={1,2,2,1,-1,-2,-2,-1},kr[]={2,1,-1,-2,-2,-1,1,2};for(int i=0;i<8;i++){int x=f+kf[i],y=r+kr[i];if(x>=0&&x<8&&y>=0&&y<8&&a[y*8+x]==(c==0?2:-2))return true;}
- for(int df=-1;df<=1;df++)for(int dy=-1;dy<=1;dy++)if(df||dy){int x=f+df,y=r+dy;if(x>=0&&x<8&&y>=0&&y<8&&a[y*8+x]==(c==0?6:-6))return true;}
- int d[8][2]={{1,0},{-1,0},{0,1},{0,-1},{1,1},{1,-1},{-1,1},{-1,-1}};for(int i=0;i<8;i++){int x=f+d[i][0],y=r+d[i][1],n=1;while(x>=0&&x<8&&y>=0&&y<8){int p=a[y*8+x];if(p){if((p>0?0:1)==c){int q=std::abs(p);if(q==5||(q==6&&n==1)||(i<4&&q==4)||(i>=4&&q==3))return true;}break;}x+=d[i][0];y+=d[i][1];n++;}}return false;}
- bool check(int c)const{return atk(k[c],1-c);}
- void play(M m){int p=a[m.f],cap=m.ep?a[m.t+(side==0?-8:8)]:a[m.t];a[m.f]=0;if(m.ep)a[m.t+(side==0?-8:8)]=0;a[m.t]=m.p?(side==0?m.p:-m.p):p;if(std::abs(p)==6)k[side]=m.t;
- if(m.cs){if(m.t==6){a[5]=a[7];a[7]=0;}if(m.t==2){a[3]=a[0];a[0]=0;}if(m.t==62){a[61]=a[63];a[63]=0;}if(m.t==58){a[59]=a[56];a[56]=0;}}
- if(p==6)cr&=~3;if(p==-6)cr&=~12;if(m.f==0||m.t==0)cr&=~2;if(m.f==7||m.t==7)cr&=~1;if(m.f==56||m.t==56)cr&=~8;if(m.f==63||m.t==63)cr&=~4;
- ep=std::abs(p)==1&&std::abs(m.t-m.f)==16?(m.t+m.f)/2:-1;half=(std::abs(p)==1||cap)?0:half+1;if(side)full++;side=1-side;}
- std::vector<M> legal()const{std::vector<M>v;auto add=[&](int f,int t,int p=0,bool e=false,bool c=false){v.push_back({f,t,p,e,c});};
- for(int s=0;s<64;s++){int p=a[s];if(!p||(p>0?0:1)!=side)continue;int f=s%8,r=s/8,q=std::abs(p),d=side==0?1:-1;
- if(q==1){int y=r+d;if(y>=0&&y<8&&!a[y*8+f]){if(y==0||y==7)for(int x=2;x<=5;x++)add(s,y*8+f,x);else add(s,y*8+f);if((side==0?r==1:r==6)&&!a[(r+2*d)*8+f])add(s,(r+2*d)*8+f);}
- for(int df:{-1,1}){int x=f+df;if(x<0||x>7||y<0||y>7)continue;int t=y*8+x;if(a[t]&&(a[t]>0?0:1)!=side){if(y==0||y==7)for(int z=2;z<=5;z++)add(s,t,z);else add(s,t);}else if(t==ep)add(s,t,0,true);}}
- else if(q==2){int ds[]={17,15,10,6,-6,-10,-15,-17};for(int x:ds){int t=s+x;if(t>=0&&t<64&&std::abs(t%8-f)<=2&&(!a[t]||(a[t]>0?0:1)!=side))add(s,t);}}
- else{int ds[8][2]={{1,0},{-1,0},{0,1},{0,-1},{1,1},{1,-1},{-1,1},{-1,-1}};int lo=q==3?4:0,hi=q==4?4:8;for(int i=lo;i<hi;i++){int x=f+ds[i][0],y=r+ds[i][1];while(x>=0&&x<8&&y>=0&&y<8){int t=y*8+x;if(!a[t])add(s,t);else{if((a[t]>0?0:1)!=side)add(s,t);break;}if(q==6)break;x+=ds[i][0];y+=ds[i][1];}}
- if(q==6&&!check(side)){if(side==0&&s==4){if((cr&1)&&!a[5]&&!a[6]&&!atk(5,1)&&!atk(6,1))add(s,6,0,false,true);if((cr&2)&&!a[1]&&!a[2]&&!a[3]&&!atk(3,1)&&!atk(2,1))add(s,2,0,false,true);}if(side==1&&s==60){if((cr&4)&&!a[61]&&!a[62]&&!atk(61,0)&&!atk(62,0))add(s,62,0,false,true);if((cr&8)&&!a[57]&&!a[58]&&!a[59]&&!atk(59,0)&&!atk(58,0))add(s,58,0,false,true);}}}}
- std::vector<M>out;for(M m:v){B n=*this;n.play(m);if(!n.check(side))out.push_back(m);}return out;}
- bool fen(std::string s){std::istringstream in(s);std::string pl,t,c,e;if(!(in>>pl>>t>>c>>e>>half>>full))return false;a.fill(0);int r=7,f=0;for(char x:pl){if(x=='/'){r--;f=0;}else if(std::isdigit(x))f+=x-'0';else{std::string pcs=" pnbrqk";int q=pcs.find(char(std::tolower(x)));if(q<1||r<0||f>7)return false;a[r*8+f]=std::isupper(x)?q:-q;if(q==6)k[std::isupper(x)?0:1]=r*8+f;f++;}}side=t=="w"?0:1;cr=(c.find('K')!=std::string::npos?1:0)|(c.find('Q')!=std::string::npos?2:0)|(c.find('k')!=std::string::npos?4:0)|(c.find('q')!=std::string::npos?8:0);ep=e=="-"?-1:(e[1]-'1')*8+e[0]-'a';return true;}
- static B start(){B b;b.fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");return b;}
- std::string key()const{std::string s;s.reserve(67);for(int p:a)s.push_back(char(p+6));s.push_back(char(side));s.push_back(char(cr));s.push_back(char(ep+1));return s;}
-};
-std::uint64_t perft(B b,int depth){if(depth==0)return 1;std::uint64_t n=0;for(M m:b.legal()){B x=b;x.play(m);n+=perft(x,depth-1);}return n;}
-void display(const B&b){for(int r=7;r>=0;r--){std::cout<<r+1<<" ";for(int f=0;f<8;f++){int p=b.a[r*8+f];char ch=p? " pnbrqk"[std::abs(p)]:'.';if(p<0)ch=char(std::toupper(ch));std::cout<<ch<<" ";}std::cout<<"\n";}std::cout<<"  a b c d e f g h\n";std::cout<<"Side: "<<(b.side?"black":"white")<<"  Castling: ";if(!b.cr)std::cout<<"-";else{if(b.cr&1)std::cout<<"K";if(b.cr&2)std::cout<<"Q";if(b.cr&4)std::cout<<"k";if(b.cr&8)std::cout<<"q";}std::cout<<"  EP: "<<(b.ep<0?"-":std::string(1,char('a'+b.ep%8))+char('1'+b.ep/8))<<"\n";}
 struct Net{
  static constexpr int H=16;
  std::unique_ptr<ZeroResNet> resnet;
