@@ -111,6 +111,27 @@ def export_onnx(path: pathlib.Path, model: ZeroNet):
     print(f"Exported ONNX model to {path}")
 
 
+def export_cpp(path: pathlib.Path, model: ZeroNet):
+    """Write a PyTorch checkpoint in the native C++ ZERONN2 binary format."""
+    model.eval()
+    tensors = [
+        model.input_weight,
+        model.output_weight,
+        model.output_bias,
+        model.hidden_bias,
+        model.side_bias,
+        model.value_weight,
+        model.value_bias,
+    ]
+    with path.open("wb") as stream:
+        stream.write(MAGIC)
+        for tensor in tensors:
+            values = tensor.detach().cpu().to(torch.float64).contiguous().reshape(-1).tolist()
+            if values:
+                stream.write(struct.pack("<" + "d" * len(values), *values))
+    print(f"Exported native C++ checkpoint to {path}")
+
+
 def load_selfplay(path: pathlib.Path):
     boards, sides, materials, moves, policies, values = [], [], [], [], [], []
     with path.open("r", encoding="utf-8") as stream:
@@ -199,6 +220,9 @@ def main():
     tr.add_argument("--epochs", type=int, default=5)
     tr.add_argument("--batch-size", type=int, default=128)
     tr.add_argument("--lr", type=float, default=0.001)
+    cpp = sub.add_parser("export-cpp", help="export a .pth checkpoint to native C++ zero.nn")
+    cpp.add_argument("input", nargs="?", default="zero.pth")
+    cpp.add_argument("--output", default="zero.nn")
     exp = sub.add_parser("export", help="export a .pth checkpoint to ONNX")
     exp.add_argument("input", nargs="?", default="zero.pth")
     exp.add_argument("--output", default="zero.onnx")
@@ -214,6 +238,9 @@ def main():
     elif args.command == "train":
         train_model(pathlib.Path(args.dataset), pathlib.Path(args.output),
                     max(1, args.epochs), max(1, args.batch_size), args.lr)
+    elif args.command == "export-cpp":
+        load_checkpoint(pathlib.Path(args.input), model)
+        export_cpp(pathlib.Path(args.output), model)
     elif args.command == "export":
         load_checkpoint(pathlib.Path(args.input), model)
         export_onnx(pathlib.Path(args.output), model)
