@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cctype>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <memory>
 #include <random>
@@ -121,7 +122,7 @@ struct Rec{B b;std::vector<M>m;std::vector<double>t;double y;};
 struct TrainStats{double policy_loss=0,value_loss=0,entropy=0;std::size_t samples=0;};
 TrainStats train(Net&n,const std::vector<Rec>&d){TrainStats stats;constexpr double policyLR=.015,valueLR=.01;for(int ep=0;ep<3;ep++)for(auto&r:d){if(r.m.empty())continue;auto h=n.hidden(r.b);std::vector<double>logits(r.m.size()),pr(r.m.size());double mx=-1e9;for(int i=0;i<(int)r.m.size();i++){logits[i]=n.logit(h,r.m[i]);mx=std::max(mx,logits[i]);}double sum=0;for(int i=0;i<(int)pr.size();i++){pr[i]=std::exp(logits[i]-mx);sum+=pr[i];}for(double&x:pr)x/=sum;std::array<double,Net::H>dh{};for(int i=0;i<(int)r.m.size();i++){stats.policy_loss-=r.t[i]*std::log(std::max(pr[i],1e-12));if(pr[i]>0)stats.entropy-=pr[i]*std::log(pr[i]);double g=pr[i]-r.t[i];int k=r.m[i].f*64+r.m[i].t;n.outBias[k]-=policyLR*g;for(int j=0;j<Net::H;j++){dh[j]+=g*n.out[k*Net::H+j];n.out[k*Net::H+j]-=policyLR*g*h[j];}}double value=n.val(r.b,h),error=value-r.y;stats.value_loss+=error*error;double vg=2.0*error*(1.0-value*value);for(int j=0;j<Net::H;j++){dh[j]+=vg*n.valueWeight[j];n.valueWeight[j]-=valueLR*vg*h[j];}n.valueBias-=valueLR*vg;for(int j=0;j<Net::H;j++){double g=dh[j]*(1.0-h[j]*h[j]);n.hiddenBias[j]-=policyLR*g;n.sideBias[r.b.side*Net::H+j]-=policyLR*g;}for(int sq=0;sq<64;sq++)if(r.b.a[sq]){int f=Net::feature(r.b.a[sq],sq);for(int j=0;j<Net::H;j++){double g=dh[j]*(1.0-h[j]*h[j]);n.in[f*Net::H+j]-=policyLR*g;}}stats.samples++;}if(stats.samples){stats.policy_loss/=stats.samples;stats.value_loss/=stats.samples;stats.entropy/=stats.samples;}return stats;}
 int sample_move(const N&root,int ply,std::mt19937&rng){double temperature=ply<20?1.0:0.25;std::vector<double>w(root.moves.size());double total=0;for(int i=0;i<(int)w.size();i++){double base=root.ev[i]>0?double(root.ev[i]):root.prior[i];w[i]=std::pow(std::max(base,1e-12),1.0/temperature);total+=w[i];}if(total<=0)return 0;std::discrete_distribution<int>pick(w.begin(),w.end());return pick(rng);}
-int selfplay(Net&n,int games,int sims,int threads){
+int selfplay(Net&n,int games,int sims,int threads,const std::string& exportPath=""){
  const int workers=std::max(1,std::min(threads,games));
  const size_t replayLimit=50000,trainBatch=2048;
  std::vector<Rec>replay;replay.reserve(replayLimit);
@@ -151,6 +152,7 @@ int selfplay(Net&n,int games,int sims,int threads){
   for(auto&t:pool)t.join();for(double result:outcomes){if(result==0.0)drawGames++;else decisiveGames++;}
   std::vector<Rec>fresh;
   for(int w=0;w<wave;w++){totalPositions+=results[w].size();totalSimulations+=plies[w]*static_cast<std::uint64_t>(sims);for(auto&rec:results[w])fresh.push_back(std::move(rec));}
+  if(!exportPath.empty()){std::ofstream out(exportPath,std::ios::app);if(!out){std::cerr<<"Cannot append self-play dataset: "<<exportPath<<std::endl;return static_cast<int>(totalPositions);}out<<std::setprecision(9);for(const auto&rec:fresh){out<<"{\\"board\\":[";for(int i=0;i<64;i++){if(i)out<<",";out<<rec.b.a[i];}out<<"],\\"side\\":"<<rec.b.side<<",\\"material\\":"<<Net::material(rec.b)<<",\\"moves\\":[";for(std::size_t i=0;i<rec.m.size();i++){if(i)out<<",";out<<(rec.m[i].f*64+rec.m[i].t);}out<<"],\\"policy\\":[";for(std::size_t i=0;i<rec.t.size();i++){if(i)out<<",";out<<rec.t[i];}out<<"],\\"value\\":"<<rec.y<<"}\\n";}}
   if(fresh.size()>=replayLimit)replay.clear();
   else if(replay.size()+fresh.size()>replayLimit)replay.erase(replay.begin(),replay.begin()+(replay.size()+fresh.size()-replayLimit));
   for(auto&rec:fresh)replay.push_back(std::move(rec));
@@ -168,7 +170,7 @@ int selfplay(Net&n,int games,int sims,int threads){
  return static_cast<int>(totalPositions);
 }
 }
-int main(int argc,char**argv){using namespace z;if(argc>1&&std::string(argv[1])=="--perft"){int d=argc>2?std::atoi(argv[2]):3;std::cout<<perft(B::start(),d)<<"\n";return 0;}Net net;bool modelLoaded=net.load("zero.nn");if(argc>1&&std::string(argv[1])=="--selfplay"){std::cerr<<"Zero checkpoint: "<<(modelLoaded?"loaded zero.nn":"fresh initialization (no valid zero.nn)")<<"\n";int g=argc>2?std::atoi(argv[2]):4,s=argc>3?std::atoi(argv[3]):64,t=argc>4?std::atoi(argv[4]):std::max(1,(int)std::thread::hardware_concurrency()/2);std::cout<<"trained positions "<<selfplay(net,std::max(1,g),std::max(8,s),std::max(1,t))<<"\n";return 0;}
+int main(int argc,char**argv){using namespace z;if(argc>1&&std::string(argv[1])=="--perft"){int d=argc>2?std::atoi(argv[2]):3;std::cout<<perft(B::start(),d)<<"\n";return 0;}Net net;bool modelLoaded=net.load("zero.nn");if(argc>1&&std::string(argv[1])=="--selfplay-export"){std::cerr<<"Zero checkpoint: "<<(modelLoaded?"loaded zero.nn":"fresh initialization (no valid zero.nn)")<<"\\n";int g=argc>2?std::atoi(argv[2]):4,s=argc>3?std::atoi(argv[3]):64,t=argc>4?std::atoi(argv[4]):std::max(1,(int)std::thread::hardware_concurrency()/2);std::string path=argc>5?argv[5]:"zero-selfplay.jsonl";std::cout<<"exported positions "<<selfplay(net,std::max(1,g),std::max(8,s),std::max(1,t),path)<<" to "<<path<<"\\n";return 0;}if(argc>1&&std::string(argv[1])=="--selfplay"){std::cerr<<"Zero checkpoint: "<<(modelLoaded?"loaded zero.nn":"fresh initialization (no valid zero.nn)")<<"\n";int g=argc>2?std::atoi(argv[2]):4,s=argc>3?std::atoi(argv[3]):64,t=argc>4?std::atoi(argv[4]):std::max(1,(int)std::thread::hardware_concurrency()/2);std::cout<<"trained positions "<<selfplay(net,std::max(1,g),std::max(8,s),std::max(1,t))<<"\n";return 0;}
  B b=B::start();std::string line,t;int sims=160;while(std::getline(std::cin,line)){
  std::istringstream in(line);in>>t;
  if(t=="uci")std::cout<<"id name Zero Independent PUCT 0.1\nid author StockZero\noption name Simulations type spin default 160 min 1 max 100000\noption name ModelFile type string default zero.nn\nuciok\n";
