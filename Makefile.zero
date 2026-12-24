@@ -1,12 +1,17 @@
 CXX ?= g++
 CXXFLAGS ?= -O3 -std=c++17 -DNDEBUG -Wall -Wextra -pedantic -march=native -pthread
+LDFLAGS ?=
+ifneq ($(ONNXRUNTIME_DIR),)
+CXXFLAGS += -DZERO_USE_ONNX -I$(ONNXRUNTIME_DIR)/include
+LDFLAGS += -L$(ONNXRUNTIME_DIR)/lib -lonnxruntime
+endif
 ifeq ($(OS),Windows_NT)
 EXE=.exe
 endif
 .PHONY: zero zero-train clean
 zero: zero$(EXE)
 zero$(EXE): src/zero/zero.cpp
-	$(CXX) $(CXXFLAGS) $< -o $@
+	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
 zero-train: zero-train$(EXE)
 zero-train$(EXE): src/zero/zero.cpp
 	$(CXX) $(CXXFLAGS) $< -o $@
