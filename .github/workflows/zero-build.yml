@@ -20,7 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Compile independent Zero
-        run: g++ -std=c++17 -O2 -Wall -Wextra -pedantic src/zero/zero.cpp -o zero
+        run: g++ -std=c++17 -O2 -Wall -Wextra -pedantic -pthread src/zero/zero.cpp -o zero
       - name: Verify legal move generation
         run: test "$(./zero --perft 3)" = "8902"
       - name: UCI smoke test
@@ -30,4 +30,4 @@ jobs:
           grep -q 'readyok' zero-smoke.txt
           grep -q '^bestmove ' zero-smoke.txt
       - name: Compile self-play trainer
-        run: g++ -std=c++17 -O2 -Wall -Wextra -pedantic src/zero/zero.cpp -o zero-train
+        run: g++ -std=c++17 -O2 -Wall -Wextra -pedantic -pthread src/zero/zero.cpp -o zero-train
