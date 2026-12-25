@@ -1,170 +1,8 @@
 // PVS/alpha-beta search, move ordering, histories, threads, and root search.
 // Compiled into the single engine translation unit by ../amalgamate.py.
 // ----------------------------------------------------------------------------
-struct RootMove { Move move; Value score = -INF, prev = -INF; int selDepth = 0; int mctsVisits = 0; std::vector<Move> pv; };
+struct RootMove { Move move; Value score = -INF, prev = -INF; int selDepth = 0; std::vector<Move> pv; };
 
-// MCTS move-ordering sidecar. Main TT entries retain verified AB data.
-// Pack a 48-bit position-key fingerprint and 16-bit move into one atomic word.
-struct MCTSHintEntry { std::atomic<U64> packed{0}; };
-static constexpr size_t MCTS_HINT_COUNT = 1u << 18;
-static constexpr U64 MCTS_HINT_KEY_MASK = (1ULL << 48) - 1;
-static MCTSHintEntry MCTSHintTable[MCTS_HINT_COUNT];
-static Move mcts_hint_probe(U64 key) {
-    if (!key) return 0;
-    const U64 packed = MCTSHintTable[key & (MCTS_HINT_COUNT - 1)].packed.load(std::memory_order_acquire);
-    return (packed >> 16) == (key & MCTS_HINT_KEY_MASK) ? (Move)(packed & 0xFFFF) : 0;
-}
-static void mcts_hint_store(U64 key, Move move) {
-    if (!key || !move) return;
-    const U64 packed = ((key & MCTS_HINT_KEY_MASK) << 16) | (U64)move;
-    MCTSHintTable[key & (MCTS_HINT_COUNT - 1)].packed.store(packed, std::memory_order_release);
-}
-static void mcts_hint_clear() {
-    for (auto& e : MCTSHintTable) e.packed.store(0, std::memory_order_relaxed);
-}
-// Estimate root difficulty for time allocation; this is not an evaluation.
-struct RootComplexityFeatures {
-    double branching = 0.0;
-    double forcing = 0.0;
-    double looseMaterial = 0.0;
-    double kingPressure = 0.0;
-    double middlegame = 0.0;
-    double endgame = 0.0;
-    double pawnRace = 0.0;
-    double quietOptions = 0.0;
-    double tacticalRisk = 0.0;
-};
-
-static double king_zone_pressure(const Position& pos, int side) {
-    const int ksq = pos.king(side);
-    const int enemy = side ^ 1;
-    U64 zone = KingAtt[ksq] | bb(ksq);
-    double pressure = 0.0;
-    while (zone) {
-        const int sq = pop_lsb(zone);
-        const int attackers = popcount(pos.attackers_to(sq, pos.occ()) & pos.byColor[enemy]);
-        pressure += std::min(2, attackers);
-    }
-    return std::clamp(pressure / 12.0, 0.0, 1.0);
-}
-
-static double endgame_pawn_race_signal(const Position& pos) {
-    const int totalNpm = pos.npm(WHITE) + pos.npm(BLACK);
-    const double endgame = std::clamp((8000.0 - totalNpm) / 6000.0, 0.0, 1.0);
-    if (endgame <= 0.0) return 0.0;
-
-    double best = 0.0;
-    for (int c = 0; c < 2; ++c) {
-        U64 pawns = pos.pieces(c, PAWN);
-        while (pawns) {
-            const int sq = pop_lsb(pawns);
-            const int file = sq & 7, rank = sq >> 3;
-            const int advance = c == WHITE ? rank : 7 - rank;
-            bool enemyPawnAhead = false;
-            U64 enemyPawns = pos.pieces(c ^ 1, PAWN);
-            while (enemyPawns) {
-                const int esq = pop_lsb(enemyPawns);
-                const int erank = esq >> 3;
-                if (std::abs((esq & 7) - file) <= 1 &&
-                    (c == WHITE ? erank > rank : erank < rank)) {
-                    enemyPawnAhead = true;
-                    break;
-                }
-            }
-            if (!enemyPawnAhead)
-                best = std::max(best, (advance + 1) / 7.0);
-        }
-    }
-    return endgame * best;
-}
-
-static RootComplexityFeatures measure_root_complexity(
-    const Position& pos, const std::vector<RootMove>& moves) {
-    RootComplexityFeatures f;
-    const int n = (int)moves.size();
-    if (!n) return f;
-
-    int captures = 0, checks = 0, promotions = 0, quiet = 0;
-    for (const RootMove& rm : moves) {
-        const bool capture = pos.is_capture(rm.move);
-        const bool check = pos.gives_check(rm.move);
-        captures += capture;
-        checks += check;
-        promotions += mtype(rm.move) == PROMO;
-        quiet += !capture && !check && mtype(rm.move) != PROMO;
-    }
-
-    // Branching is only a weak signal: a normal opening has many legal moves,
-    // but that alone does not make the position strategically complex.
-    f.branching = std::clamp((double)(n - 8) / 24.0, 0.0, 1.0);
-    f.forcing = std::clamp((captures + 1.5 * checks + 2.0 * promotions) / std::max(1.0, (double)n), 0.0, 1.0);
-    f.quietOptions = (double)quiet / n;
-
-    // Count attacked valuable pieces, with extra weight for pieces that are undefended.
-    double attacked = 0.0, hanging = 0.0;
-    for (int side = 0; side < 2; ++side) {
-        for (int pt = KNIGHT; pt <= QUEEN; ++pt) {
-            U64 pieces = pos.pieces(side, pt);
-            while (pieces) {
-                const int sq = pop_lsb(pieces);
-                const bool enemyAttack = pos.attacked_by(sq, side ^ 1);
-                if (!enemyAttack) continue;
-                const double weight = pt == QUEEN ? 1.0 : pt == ROOK ? 0.75 : 0.45;
-                attacked += weight;
-                if (!pos.attacked_by(sq, side)) hanging += weight;
-            }
-        }
-    }
-    f.looseMaterial = std::clamp((attacked + 1.8 * hanging) / 7.0, 0.0, 1.0);
-
-    f.kingPressure = std::clamp(
-        0.5 * (king_zone_pressure(pos, WHITE) + king_zone_pressure(pos, BLACK))
-        + (pos.in_check() ? 0.35 : 0.0), 0.0, 1.0);
-
-    // StockZero's piece values give the initial position 16,604 total
-    // non-pawn centipawns. Normalize against that, then use a phase curve
-    // that is low in the full-material opening and in bare endgames, and
-    // peaks when enough material has been exchanged for middlegame play.
-    constexpr double INITIAL_NONPAWN_MATERIAL = 16604.0;
-    const double materialPhase = std::clamp(
-        (double)(pos.npm(WHITE) + pos.npm(BLACK)) / INITIAL_NONPAWN_MATERIAL,
-        0.0, 1.0);
-    f.middlegame = std::clamp(
-        4.0 * materialPhase * (1.0 - materialPhase), 0.0, 1.0);
-    f.endgame = std::clamp((0.42 - materialPhase) / 0.42, 0.0, 1.0);
-    f.pawnRace = endgame_pawn_race_signal(pos);
-
-    // Tactical risk is deliberately independent of the strategic/endgame
-    // signals: a low-material position can still contain a forcing mating attack.
-    f.tacticalRisk = std::clamp(
-        0.40 * f.forcing + 0.32 * f.looseMaterial + 0.28 * f.kingPressure,
-        0.0, 1.0);
-    return f;
-}
-
-// A high score means many plausible quiet continuations and positional tension;
-// forcing tactics and immediate king danger shift work back toward PVS.
-static double estimate_root_complexity(
-    const Position& pos, const std::vector<RootMove>& moves) {
-    const RootComplexityFeatures f = measure_root_complexity(pos, moves);
-
-    // Quiet choices and branching matter only when the material phase says
-    // there is a genuine middlegame. Otherwise the initial position would
-    // look "complex" merely because it has many legal developing moves.
-    const double strategic =
-        0.25 * f.middlegame
-        + 0.12 * f.branching * f.middlegame
-        + 0.12 * f.quietOptions
-        + 0.20 * f.looseMaterial
-        + 0.11 * f.kingPressure
-        + 0.10 * f.endgame
-        + 0.10 * f.pawnRace;
-
-    // Tactical instability shifts work toward PVS rather than root MCTS.
-    const double tacticalAttenuation =
-        std::clamp(1.0 - 0.75 * f.tacticalRisk, 0.0, 1.0);
-    return std::clamp(strategic * tacticalAttenuation, 0.0, 1.0);
-}
 // Update eval instability.
 static double update_eval_instability(Value currentEval) {
     if (!HasPreviousRootEval) {
@@ -183,66 +21,6 @@ static double update_eval_instability(Value currentEval) {
 
     return EvalInstability;
 }
-// Adaptive root-MCTS allocation.
-// Complexity <= 0.25: PVS only. From 0.25 to 0.90, MCTS allocation
-// ramps smoothly from 0% to 100% of the configured simulation budget.
-// Tactical risk then attenuates the budget; being in check disables MCTS.
-// PVS remains the final search and verifies the selected root move.
-static int choose_mcts_budget(
-    const Position& pos,
-    const RootComplexityFeatures& f,
-    double complexity,
-    int maximum
-) {
-    if (maximum <= 0 || pos.in_check()) return 0;
-    // Non-adaptive mode uses the configured fixed simulation budget.
-    if (!OptAdaptiveMCTS) return maximum;
-
-    constexpr double MCTS_START = 0.25;
-    constexpr double MCTS_FULL = 0.90;
-
-    double x = std::clamp(
-        (complexity - MCTS_START) /
-        (MCTS_FULL - MCTS_START),
-        0.0, 1.0
-    );
-
-    double strategicWeight = x * x * (3.0 - 2.0 * x);
-
-    // Endgames can be strategically difficult despite having few legal moves.
-    // Pawn races add a separate signal, while forcing/tactical positions still
-    // shift computation toward the verifying PVS search.
-    const double endgameWeight = std::clamp(
-        0.12 * f.endgame + 0.28 * f.pawnRace, 0.0, 0.40);
-    // Keep the endgame boost conservative: MCTS supplements PVS rather than
-    // consuming most of the move budget simply because material is low.
-    strategicWeight = std::max(strategicWeight,
-        std::min(0.30, endgameWeight * f.quietOptions));
-
-    // Carry root-evaluation uncertainty into simulation allocation.
-    strategicWeight *= 1.0 + 0.20 * EvalInstability;
-    strategicWeight = std::clamp(strategicWeight, 0.0, 1.0);
-
-    // Tactical override: when the root is exceptionally forcing or dangerous,
-    // do not spend the clock on a speculative MCTS sidecar. PVS/Alpha-Beta
-    // remains the primary search and its tactical extensions/qsearch take over.
-    if (f.tacticalRisk >= 0.72 ||
-        f.kingPressure >= 0.88 ||
-        (f.forcing >= 0.80 && f.looseMaterial >= 0.45))
-        return 0;
-
-    // Gradually reduce MCTS as tactical risk rises. Quiet endgames and pawn
-    // races retain their strategic boost above, but never bypass this gate.
-    double tacticalWeight = std::clamp(
-        1.0 - 0.90 * f.tacticalRisk,
-        0.0, 1.0
-    );
-
-    return std::clamp(
-        (int)std::lround(maximum * strategicWeight * tacticalWeight),
-        0, maximum
-    );
-}
 
 struct Stack { Move cur = 0, excluded = 0, killers[2] = { 0, 0 }; Value eval = NONE; int16_t(*cont)[64] = nullptr; };
 
@@ -253,16 +31,14 @@ struct Thread {
     // Keep the recursive hot path thread-local; publish in 1024-node batches.
     U64 localNodes = 0;
     // Per-iteration search-order diagnostics; thread-local to avoid hot-loop atomics.
-    std::atomic<U64> diagSearchNodes{0}, diagMovesSearched{0};
-    std::atomic<U64> diagTTProbes{0}, diagTTHits{0}, diagTTCutoffs{0};
-    std::atomic<U64> diagLMRSearches{0}, diagLMRResearches{0}, diagLMRFailHigh{0}, diagLMRReducedPlies{0};
-    std::atomic<U64> diagBetaCutoffs{0}, diagFirstMoveCutoffs{0}, diagTTMoveCutoffs{0};
-    std::atomic<U64> diagLmpPrunes{0}, diagHistoryPrunes{0}, diagFutilityPrunes{0};
-    std::atomic<U64> diagSeePrunes{0}, diagHistoryProtected{0};
-    // Atomic snapshots prevent races when the main thread prints helper-thread diagnostics.
-    std::atomic<U64> qsNodes{0}, qsEvals{0}, qsTTHits{0}, qsTTCutoffs{0};
-    std::atomic<U64> qsDeltaPrunes{0}, qsSEEPrunes{0}, qsIllegalMoves{0};
-    std::atomic<U64> qsMovesSearched{0}, qsCheckEvasions{0};
+    U64 diagSearchNodes = 0, diagMovesSearched = 0;
+    U64 diagBetaCutoffs = 0, diagFirstMoveCutoffs = 0, diagTTMoveCutoffs = 0;
+    U64 diagLmpPrunes = 0, diagHistoryPrunes = 0, diagFutilityPrunes = 0;
+    U64 diagSeePrunes = 0, diagHistoryProtected = 0;
+    // Thread-local qsearch counters: no atomics in the recursive hot path.
+    U64 qsNodes = 0, qsEvals = 0, qsTTHits = 0, qsTTCutoffs = 0;
+    U64 qsDeltaPrunes = 0, qsSEEPrunes = 0, qsIllegalMoves = 0;
+    U64 qsMovesSearched = 0, qsCheckEvasions = 0;
     int rootDepth = 0, selDepth = 0, pvIdx = 0;
     std::atomic<int> completedDepth{ 0 };
     std::vector<RootMove> rootMoves;
@@ -298,7 +74,7 @@ struct Thread {
         }
     }
     template <bool PV> Value search(Value alpha, Value beta, int depth, int ply, bool cutNode);
-    template <bool PV> Value qsearch(Value alpha, Value beta, int ply, bool mctsStore = false);
+    template <bool PV> Value qsearch(Value alpha, Value beta, int ply);
     void iterate();
     void print_info(int depth);
     void update_stats(Move best, int depth, int ply, Move* quiets, int nq, Move* caps, int nc);
@@ -316,22 +92,16 @@ std::string score_str(Value v) {
 // Staged move picker: TT move -> good captures -> killers -> counter -> quiets -> bad captures.
 // Moves are generated lazily, so a cutoff on the first move never pays for generating the rest.
 struct MovePicker {
-    enum { TT, CAP_INIT, GOOD_CAP, MCTS, K1, K2, CM, Q_INIT, QUIET, BAD_CAP, EV_INIT, EVASION, QC_INIT, QCAP, DONE };
+    enum { TT, CAP_INIT, GOOD_CAP, K1, K2, CM, Q_INIT, QUIET, BAD_CAP, EV_INIT, EVASION, QC_INIT, QCAP, DONE };
     Thread& th; Position& pos; int ply, stage, cur = 0, end = 0, nbad = 0, curBad = 0;
     bool qs, inCheck;
-    Move tt = 0, mcts = 0, cm = 0, ml[256], bad[256], given[4] = { 0, 0, 0, 0 };   // killer1, killer2, counter actually returned
+    Move tt = 0, cm = 0, ml[256], bad[256], given[4] = { 0, 0, 0, 0 };   // killer1, killer2, counter actually returned
     int sc[256];
-    bool givesCheckCache[256] = {};
-    bool checkKnown[256] = {};
-    int historyScoreCache[256] = {};
-    int historyDisagreementCache[256] = {};
-    bool historyKnown[256] = {};
-    bool lastGivesCheck = false;
-    int lastHistoryScore = 0, lastHistoryDisagreement = 0;
-    bool lastHistoryKnown = false;
+    bool useCont1 = false;
+    bool useCont2 = false;
 
     MovePicker(Thread& t, int p, Move ttMove, bool qsearch);
-    int quiet_score(Move m, bool& givesCheck, int& historyScore, int& historyDisagreement) const;
+    int quiet_score(Move m) const;
     int capture_score(Move m) const;
     Move pick() {
         int bi = cur;
@@ -347,11 +117,6 @@ struct MovePicker {
         if (bi != cur) {
             std::swap(ml[cur], ml[bi]);
             std::swap(sc[cur], sc[bi]);
-            std::swap(givesCheckCache[cur], givesCheckCache[bi]);
-            std::swap(checkKnown[cur], checkKnown[bi]);
-            std::swap(historyScoreCache[cur], historyScoreCache[bi]);
-            std::swap(historyDisagreementCache[cur], historyDisagreementCache[bi]);
-            std::swap(historyKnown[cur], historyKnown[bi]);
         }
 
         return ml[cur++];
@@ -368,11 +133,17 @@ MovePicker::MovePicker(Thread& t, int p, Move ttMove, bool qsearch) : th(t), pos
     inCheck = pos.in_check();
     if (ttMove && pos.pseudo_legal(ttMove) && (!qs || inCheck || (mtype(ttMove) == PROMO ? mpromo(ttMove) == QUEEN : pos.is_capture(ttMove)))) tt = ttMove;
     stage = TT;
-    if (!qs) mcts = mcts_hint_probe(pos.key());
     if (!qs && ply >= 1 && th.ss[ply - 1].cur && th.ss[ply - 1].cur != NULLMV) {
         Move pm = th.ss[ply - 1].cur; cm = th.counter[pos.board[mto(pm)]][mto(pm)];
 
     }
+    useCont1 = ply >= 1 &&
+        th.ss[ply - 1].cur &&
+        th.ss[ply - 1].cur != NULLMV;
+
+    useCont2 = ply >= 2 &&
+        th.ss[ply - 2].cur &&
+        th.ss[ply - 2].cur != NULLMV;
 }
 int MovePicker::capture_score(Move m) const {
     int from = mfrom(m);
@@ -424,64 +195,23 @@ void update_correction_history(int side, U64 key, int bonus) {
             break;
     }
 }
-// Weighted, scale-stable history blend. Each available context contributes
-// according to its weight; dividing by the active weight sum keeps the score
-// on the same approximate scale at shallow and deep plies.
-struct QuietHistoryStats {
-    int score = 0;
-    int disagreement = 0;
-};
+int MovePicker::quiet_score(Move m) const {
+    int f = mfrom(m);
+    int t = mto(m);
+    int pc = pos.board[f];
 
-// Blend the available history contexts on a common scale. Disagreement is
-// their weighted mean absolute deviation from the blend, used as uncertainty.
-static QuietHistoryStats quiet_history_stats(
-    const Thread& th, const Position& pos, int ply, Move m
-) {
-    const int from = mfrom(m), to = mto(m);
-    const int piece = pos.board[from];
-    int values[4], weights[4], count = 0;
-    values[count] = th.hist[pos.side][from][to]; weights[count++] = 4;
+    int s = th.hist[pos.side][f][t];
 
-    if (ply >= 1 && th.ss[ply - 1].cur && th.ss[ply - 1].cur != NULLMV) {
-        values[count] = th.ss[ply - 1].cont[piece][to]; weights[count++] = 3;
-    }
-    if (ply >= 2 && th.ss[ply - 2].cur && th.ss[ply - 2].cur != NULLMV) {
-        values[count] = th.ss[ply - 2].cont[piece][to]; weights[count++] = 2;
-    }
-    if (ply >= 4 && th.ss[ply - 4].cur && th.ss[ply - 4].cur != NULLMV) {
-        values[count] = th.ss[ply - 4].cont[piece][to]; weights[count++] = 1;
-    }
+    if (useCont1)
+        s += 2 * th.ss[ply - 1].cont[pc][t];
 
-    int weighted = 0, totalWeight = 0;
-    for (int i = 0; i < count; ++i) {
-        weighted += weights[i] * values[i];
-        totalWeight += weights[i];
-    }
-
-    QuietHistoryStats result;
-    result.score = weighted / std::max(1, totalWeight);
-    int deviation = 0;
-    for (int i = 0; i < count; ++i)
-        deviation += weights[i] * std::abs(values[i] - result.score);
-    result.disagreement = deviation / std::max(1, totalWeight);
-    return result;
-}
-
-int MovePicker::quiet_score(Move m, bool& givesCheck, int& historyScore, int& historyDisagreement) const {
-    const QuietHistoryStats history = quiet_history_stats(th, pos, ply, m);
-    historyScore = history.score;
-    historyDisagreement = history.disagreement;
-    int score = historyScore;
-
-    // Cache checking status for search; only quiet ordering suppresses the
-    // bonus while the side is in check.
-    givesCheck = pos.gives_check(m);
-    if (!inCheck && givesCheck)
-        score += 12000;
+    if (useCont2)
+        s += th.ss[ply - 2].cont[pc][t];
 
     if (mtype(m) == PROMO)
-        score -= 20000;
-    return score;
+        s -= 20000;
+
+    return s;
 }
 static bool has_legal_move(const Position& pos) {
     Move moves[256];
@@ -496,7 +226,7 @@ Move MovePicker::next(bool skipQuiets) {
     for (;;) switch (stage) {
     case TT:
         stage = inCheck ? EV_INIT : qs ? QC_INIT : CAP_INIT;
-        if (tt) { lastGivesCheck = pos.gives_check(tt); return tt; }
+        if (tt) return tt;
         break;
     case CAP_INIT:
         end = pos.gen(ml, GEN_CAPS); cur = 0;
@@ -507,31 +237,20 @@ Move MovePicker::next(bool skipQuiets) {
             Move m = pick();
             if (m == tt) continue;
             if (!pos.see_ge(m, 0)) { bad[nbad++] = m; continue; }
-            lastGivesCheck = pos.gives_check(m);
             return m;
         }
-        stage = MCTS; break;
-    case MCTS:
-        stage = K1;
-        if (!skipQuiets && mcts && mcts != tt && mcts != given[0] && mcts != given[1] && mcts != cm &&
-            mcts != th.ss[ply].killers[0] && mcts != th.ss[ply].killers[1] &&
-            !pos.is_capture(mcts) && mtype(mcts) != PROMO && pos.pseudo_legal(mcts)) {
-            given[3] = mcts;
-            lastGivesCheck = pos.gives_check(mcts);
-            return mcts;
-        }
-        break;
+        stage = K1; break;
     case K1: case K2: {
         int idx = stage == K1 ? 0 : 1;
         Move k = th.ss[ply].killers[idx];
         stage++;
         if (skipQuiets) break;
-        if (k && k != tt && (idx == 0 || k != th.ss[ply].killers[0]) && !pos.is_capture(k) && mtype(k) != PROMO && pos.pseudo_legal(k)) { given[idx] = k; lastGivesCheck = pos.gives_check(k); return k; }
+        if (k && k != tt && (idx == 0 || k != th.ss[ply].killers[0]) && !pos.is_capture(k) && mtype(k) != PROMO && pos.pseudo_legal(k)) { given[idx] = k; return k; }
         break;
     }
     case CM:
         stage = Q_INIT;
-        if (!skipQuiets && cm && cm != tt && cm != th.ss[ply].killers[0] && cm != th.ss[ply].killers[1] && !pos.is_capture(cm) && mtype(cm) != PROMO && pos.pseudo_legal(cm)) { given[2] = cm; lastGivesCheck = pos.gives_check(cm); return cm; }
+        if (!skipQuiets && cm && cm != tt && cm != th.ss[ply].killers[0] && cm != th.ss[ply].killers[1] && !pos.is_capture(cm) && mtype(cm) != PROMO && pos.pseudo_legal(cm)) { given[2] = cm; return cm; }
         break;
     case Q_INIT: {
         if (skipQuiets) { stage = BAD_CAP; break; }
@@ -547,70 +266,38 @@ Move MovePicker::next(bool skipQuiets) {
                 continue;
 
             ml[out] = m;
-            bool givesCheck = false;
-            int historyScore = 0, historyDisagreement = 0;
-            sc[out] = quiet_score(m, givesCheck, historyScore, historyDisagreement);
-            givesCheckCache[out] = givesCheck;
-            checkKnown[out] = true;
-            historyScoreCache[out] = historyScore;
-            historyDisagreementCache[out] = historyDisagreement;
-            historyKnown[out] = true;
+            sc[out] = quiet_score(m);
             out++;
         }
         end = out;
         stage = QUIET; break;
     }
     case QUIET:
-        if (!skipQuiets && cur < end) {
-            Move m = pick();
-            lastGivesCheck = checkKnown[cur - 1] ? givesCheckCache[cur - 1] : pos.gives_check(m);
-            lastHistoryKnown = historyKnown[cur - 1];
-            lastHistoryScore = historyScoreCache[cur - 1];
-            lastHistoryDisagreement = historyDisagreementCache[cur - 1];
-            return m;
-        }
+        if (!skipQuiets && cur < end) return pick();
         stage = BAD_CAP; break;
     case BAD_CAP:
-        if (curBad < nbad) { Move m = bad[curBad++]; lastGivesCheck = pos.gives_check(m); return m; }
+        if (curBad < nbad) return bad[curBad++];
         stage = DONE; break;
     case EV_INIT:
         end = pos.gen(ml, GEN_ALL); cur = 0;
         for (int i = 0; i < end; i++) {
             Move m = ml[i];
 
-            if (pos.is_capture(m)) {
+            if (pos.is_capture(m))
                 sc[i] = 1000000 + capture_score(m);
-                checkKnown[i] = false;
-            } else {
-                bool givesCheck = false;
-                int historyScore = 0, historyDisagreement = 0;
-                sc[i] = quiet_score(m, givesCheck, historyScore, historyDisagreement);
-                givesCheckCache[i] = givesCheck;
-                checkKnown[i] = true;
-                historyScoreCache[i] = historyScore;
-                historyDisagreementCache[i] = historyDisagreement;
-                historyKnown[i] = true;
-            }
+            else
+                sc[i] = quiet_score(m);
         }
         stage = EVASION; break;
     case EVASION:
-        while (cur < end) {
-            Move m = pick();
-            if (m != tt) {
-                lastGivesCheck = checkKnown[cur - 1] ? givesCheckCache[cur - 1] : pos.gives_check(m);
-                lastHistoryKnown = historyKnown[cur - 1];
-                lastHistoryScore = historyScoreCache[cur - 1];
-                lastHistoryDisagreement = historyDisagreementCache[cur - 1];
-                return m;
-            }
-        }
+        while (cur < end) { Move m = pick(); if (m != tt) return m; }
         stage = DONE; break;
     case QC_INIT:
         end = pos.gen(ml, GEN_CAPS); cur = 0;
         for (int i = 0; i < end; i++) sc[i] = capture_score(ml[i]);
         stage = QCAP; break;
     case QCAP:
-        while (cur < end) { Move m = pick(); if (m != tt) { lastGivesCheck = pos.gives_check(m); return m; } }
+        while (cur < end) { Move m = pick(); if (m != tt) return m; }
         stage = DONE; break;
     default: return 0;
     }
@@ -625,10 +312,10 @@ void Thread::check_limits() {
 
 void Thread::print_info(int depth) {
     if (QuietSearchOutput) return;
-    U64 searchNodes = 0, movesSearched = 0, betaCutoffs = 0, ttProbes = 0;
+    // Publish this thread's sub-1024 node remainder before reporting UCI totals.
+    flush_nodes();
+    U64 searchNodes = 0, movesSearched = 0, betaCutoffs = 0;
     U64 firstMoveCutoffs = 0, ttMoveCutoffs = 0;
-    U64 ttHits = 0, ttCutoffs = 0;
-    U64 lmrSearches = 0, lmrResearches = 0, lmrFailHigh = 0, lmrReducedPlies = 0;
     U64 lmpPrunes = 0, historyPrunes = 0, futilityPrunes = 0;
     U64 seePrunes = 0, historyProtected = 0;
     U64 qNodes = 0, qEvals = 0, qTTHits = 0, qTTCutoffs = 0;
@@ -643,18 +330,11 @@ void Thread::print_info(int depth) {
         qIllegal += t->qsIllegalMoves;
         qMoves += t->qsMovesSearched;
         qEvasions += t->qsCheckEvasions;
-        searchNodes += t->diagSearchNodes.load(std::memory_order_relaxed);
-        movesSearched += t->diagMovesSearched.load(std::memory_order_relaxed);
+        searchNodes += t->diagSearchNodes;
+        movesSearched += t->diagMovesSearched;
         betaCutoffs += t->diagBetaCutoffs;
         firstMoveCutoffs += t->diagFirstMoveCutoffs;
         ttMoveCutoffs += t->diagTTMoveCutoffs;
-        ttProbes += t->diagTTProbes.load(std::memory_order_relaxed);
-        ttHits += t->diagTTHits.load(std::memory_order_relaxed);
-        ttCutoffs += t->diagTTCutoffs.load(std::memory_order_relaxed);
-        lmrSearches += t->diagLMRSearches;
-        lmrResearches += t->diagLMRResearches;
-        lmrFailHigh += t->diagLMRFailHigh;
-        lmrReducedPlies += t->diagLMRReducedPlies;
         lmpPrunes += t->diagLmpPrunes;
         historyPrunes += t->diagHistoryPrunes;
         futilityPrunes += t->diagFutilityPrunes;
@@ -684,13 +364,6 @@ void Thread::print_info(int depth) {
         (unsigned long long)firstMoveCutoffs,
         betaCutoffs ? 100.0 * (double)firstMoveCutoffs / (double)betaCutoffs : 0.0,
         (unsigned long long)ttMoveCutoffs);
-    printf("info string ttstats depth %d hits %llu cutoffs %llu hit_rate %.2f%%\n",
-        depth, (unsigned long long)ttHits, (unsigned long long)ttCutoffs,
-        ttProbes ? 100.0 * (double)ttHits / (double)ttProbes : 0.0);
-    printf("info string lmrstats depth %d reduced_searches %llu researches %llu fail_high %llu avg_reduction %.2f\n",
-        depth, (unsigned long long)lmrSearches, (unsigned long long)lmrResearches,
-        (unsigned long long)lmrFailHigh,
-        lmrSearches ? (double)lmrReducedPlies / (double)lmrSearches : 0.0);
     printf("info string pruning depth %d lmp %llu history %llu futility %llu see %llu history_protected %llu\n",
         depth, (unsigned long long)lmpPrunes, (unsigned long long)historyPrunes,
         (unsigned long long)futilityPrunes, (unsigned long long)seePrunes,
@@ -701,10 +374,6 @@ void Thread::print_info(int depth) {
         (unsigned long long)qDelta, (unsigned long long)qSEE,
         (unsigned long long)qIllegal, (unsigned long long)qMoves,
         (unsigned long long)qEvasions);
-    const U64 allSearchNodes = searchNodes + qNodes;
-    printf("info string nodebalance depth %d main %llu qsearch %llu qsearch_share %.2f%%\n",
-        depth, (unsigned long long)searchNodes, (unsigned long long)qNodes,
-        allSearchNodes ? 100.0 * (double)qNodes / (double)allSearchNodes : 0.0);
     }
     fflush(stdout);
 }
@@ -725,10 +394,8 @@ void update_capture_history(
 void Thread::update_stats(Move best, int depth, int ply, Move* quiets, int nq, Move* caps, int nc) {
     int us = pos.side, bonus = std::min(180 * depth - 100, 1600);
     auto updCont = [&](int pc, int to, int b) {
-        for (int k : {1, 2, 4})
-            if (ply >= k && ss[ply - k].cur && ss[ply - k].cur != NULLMV)
-                upd(ss[ply - k].cont[pc][to], b);
-    };
+        for (int k : {1, 2}) if (ply >= k && ss[ply - k].cur && ss[ply - k].cur != NULLMV) upd(ss[ply - k].cont[pc][to], b);
+        };
     bool isCapture = pos.is_capture(best);
 
     if (!isCapture && mtype(best) != PROMO) {
@@ -762,7 +429,7 @@ void Thread::update_stats(Move best, int depth, int ply, Move* quiets, int nq, M
     for (int i = 0; i < nc; i++) { Move c = caps[i]; int vic = mtype(c) == EP ? PAWN : ptype(pos.board[mto(c)]); upd(capHist[pos.board[mfrom(c)]][mto(c)][vic], -bonus); }
 }
 
-template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply, bool mctsStore) {
+template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply) {
     const Value alphaOriginal = alpha;
     if (OptDebug) ++qsNodes;
     pvl[ply] = ply;
@@ -798,7 +465,7 @@ template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply, bool 
         if (hit && tt.score != NONE && !(tt.bound == B_NONE) && ((tt.score > ev && (tt.bound & B_LOWER)) || (tt.score < ev && (tt.bound & B_UPPER)))) best = tt.score;
         if (best >= beta) {
             if (!has_legal_move(pos)) return 0;
-            if (!hit) TT.store(tte, key, best, ev, 0, B_LOWER, false, 0, ply, mctsStore);
+            if (!hit) TT.store(tte, key, best, ev, 0, B_LOWER, false, 0, ply);
             return best;
         }
         if (best > alpha) alpha = best;
@@ -811,7 +478,7 @@ template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply, bool 
         moves++;
         if (inCheck) if (OptDebug) ++qsCheckEvasions;
         if (!inCheck && best > -TBWIN_IN_MAX) {
-            if (mtype(m) != PROMO && futBase + PieceValue[mtype(m) == EP ? PAWN : ptype(pos.board[mto(m)])] <= alpha && !mp.lastGivesCheck) {
+            if (mtype(m) != PROMO && futBase + PieceValue[mtype(m) == EP ? PAWN : ptype(pos.board[mto(m)])] <= alpha && !pos.gives_check(m)) {
                 if (OptDebug) ++qsDeltaPrunes;
                 best = std::max(best, std::min(futBase, alpha));
                 continue;
@@ -821,7 +488,7 @@ template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply, bool 
         if (OptDebug) ++qsMovesSearched;
         PREFETCH(&TT.at(pos.key_after(m)));
         pos.do_move(m);
-        Value v = -qsearch<PV>(-beta, -alpha, ply + 1, mctsStore);
+        Value v = -qsearch<PV>(-beta, -alpha, ply + 1);
         pos.undo_move();
         if (Stop.load(std::memory_order_relaxed)) return 0;
         if (v > best) {
@@ -840,7 +507,7 @@ template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply, bool 
     // ordinary static evaluation.
     if (!inCheck && !moves && !has_legal_move(pos))
         return 0;
-    TT.store(tte, key, best, NONE, 0, best >= beta ? B_LOWER : best <= alphaOriginal ? B_UPPER : B_EXACT, false, bestMove, ply, mctsStore);
+    TT.store(tte, key, best, NONE, 0, best >= beta ? B_LOWER : best <= alphaOriginal ? B_UPPER : B_EXACT, false, bestMove, ply);
     return best;
 }
 
@@ -869,17 +536,12 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
     Move excluded = ss[ply].excluded;
     U64 key = pos.key() ^ (excluded ? (U64)excluded * 0x9E3779B97F4A7C15ULL : 0);
     TTable::Cl& tte = TT.at(key);   // computed once; reused by every probe/store below on this same key
-    if (OptDebug) ++diagTTProbes;
     TTData tt; bool hit = TT.probe(tte, key, ply, tt);
-    if (OptDebug && hit) ++diagTTHits;
     Move ttMove = root ? rootMoves[pvIdx].pv.empty() ? 0 : rootMoves[pvIdx].pv[0] : (hit ? tt.move : 0);
     Value ttValue = hit ? tt.score : NONE;
     bool ttPv = PV || (hit && tt.pv);
     if (!PV && !excluded && hit && tt.depth >= depth && ttValue != NONE && pos.rule50() < 90 &&
-        (tt.bound == B_EXACT || (tt.bound & B_LOWER ? ttValue >= beta : ttValue <= alpha))) {
-        if (OptDebug) ++diagTTCutoffs;
-        return ttValue;
-    }
+        (tt.bound == B_EXACT || (tt.bound & B_LOWER ? ttValue >= beta : ttValue <= alpha))) return ttValue;
 
 #ifdef USE_FATHOM
     if (!root && !excluded && TBLargestPieces && pos.rule50() == 0 && !pos.castling() && popcount(pos.occ()) <= TBLargestPieces &&
@@ -987,19 +649,10 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
         int f = mfrom(m), t = mto(m), pc = pos.board[f];
         bool capture = pos.board[t] || mtype(m) == EP, promo = mtype(m) == PROMO;
         bool quiet = !capture && !promo;
-        bool givesCheck = root ? pos.gives_check(m) : mp.lastGivesCheck;
+        bool givesCheck = pos.gives_check(m);
         int newDepth = depth - 1;
         int r0 = LMR[std::min(depth, 63)][std::min(moveCount, 63)];
-        QuietHistoryStats historyStats{};
-        if (quiet) {
-            if (!root && mp.lastHistoryKnown) {
-                historyStats.score = mp.lastHistoryScore;
-                historyStats.disagreement = mp.lastHistoryDisagreement;
-            } else {
-                historyStats = quiet_history_stats(*this, pos, ply, m);
-            }
-        }
-        int histScore = historyStats.score;
+        int histScore = quiet ? hist[us][f][t] + (ply >= 1 && ss[ply - 1].cur && ss[ply - 1].cur != NULLMV ? ss[ply - 1].cont[pc][t] : 0) : 0;
 
         // Never prune legal evasions: a quiet or losing-looking move may be the only way out of check.
         if (!root && !inCheck && best > -TBWIN_IN_MAX && pos.has_nonpawn(us)) {
@@ -1009,12 +662,12 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
                 // Good history protects a move from LMP and relaxes its other
                 // pruning thresholds; poor history modestly tightens them.
                 const bool historyGood = histScore >= 3000;
-                const int lateMoveThreshold = (2 + depth * depth) / (2 - improving);
+                const int lateMoveThreshold = (3 + depth * depth) / (2 - improving);
                 if (!PV && moveCount >= lateMoveThreshold && !historyGood) {
                     if (OptDebug) ++diagLmpPrunes;
                     continue;
                 }
-                if (lmrDepth < 7 && histScore < -2400 * depth) {
+                if (lmrDepth < 7 && histScore < -3000 * depth) {
                     if (OptDebug) ++diagHistoryPrunes;
                     continue;
                 }
@@ -1028,7 +681,7 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
                 }
 
                 const int historySee = std::clamp(histScore / 64, -80, 80);
-                const int seeThreshold = -20 * lmrDepth * lmrDepth - historySee;
+                const int seeThreshold = -30 * lmrDepth * lmrDepth - historySee;
                 if (!pos.see_ge(m, seeThreshold)) {
                     if (OptDebug) ++diagSeePrunes;
                     continue;
@@ -1090,50 +743,33 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
             r -= ttPv;
             r -= inCheck;
 
-            // Aggressive history-aware LMR:
-            // poor-history quiets are reduced more; promising moves are protected.
+            // History-based adjustments. Strong positive history earns a
+            // smaller reduction; consistently poor quiet moves are reduced a
+            // little more. Keep the adjustment bounded and conservative.
             if (quiet) {
-                r -= histScore / 4500;
-                if (histScore > 6000) r--;
-                else if (histScore < -5000) r++;
-
-                // Conflicting contexts mean the history estimate is uncertain.
-                // Protect uncertain moves from the most aggressive reductions.
-                if (historyStats.disagreement > 5000)
-                    r--;
-
-                // Increase reductions for genuinely late quiet moves.
-                // Tactical moves, checks, PV moves and TT moves retain protection.
-                if (depth >= 6) {
-                    if (moveCount >= 12) r += 2;
-                    else if (moveCount >= 6) r++;
-                }
+                r -= histScore / 5500;
+                if (histScore > 7000) r--;
+                else if (histScore < -7000) r++;
             }
 
-            // Volatile evaluations are less trustworthy: reduce less aggressively.
+            // When root evaluations have been volatile, search less
+            // aggressively: the current position is less predictable.
             if (EvalInstability.load(std::memory_order_relaxed) > 0.55 && quiet)
-                r--;
+                r -= 1;
 
-            // Protect early PV moves and the TT move.
+            // Additional protection for promising moves
             if (moveCount == 2 && PV)
                 r--;
 
             if (ttMove == m)
                 r--;
 
-            // Never reduce below one ply of child search.
+            // Keep reductions within safe bounds
             r = std::clamp(r, 0, std::max(0, childDepth - 1));
 
             int d = childDepth - r;
-            if (OptDebug && d < childDepth) {
-                ++diagLMRSearches;
-                diagLMRReducedPlies += (U64)(childDepth - d);
-            }
             v = -search<false>(-alpha - 1, -alpha, d, ply + 1, true);
-            if (v > alpha && d < childDepth) {
-                if (OptDebug) { ++diagLMRResearches; ++diagLMRFailHigh; }
-                v = -search<false>(-alpha - 1, -alpha, childDepth, ply + 1, !cutNode);
-            }
+            if (v > alpha && d < childDepth) v = -search<false>(-alpha - 1, -alpha, childDepth, ply + 1, !cutNode);
         }
         else if (!PV || moveCount > 1) v = -search<false>(-alpha - 1, -alpha, childDepth, ply + 1, !cutNode);
         else v = alpha + 1;
@@ -1199,8 +835,6 @@ void Thread::iterate() {
     int stability = 0; Move lastBest = 0;
     for (rootDepth = 1; rootDepth <= maxDepth && !Stop; rootDepth++) {
         diagSearchNodes = diagMovesSearched = 0;
-        diagTTProbes = diagTTHits = diagTTCutoffs = 0;
-        diagLMRSearches = diagLMRResearches = diagLMRFailHigh = diagLMRReducedPlies = 0;
         diagBetaCutoffs = diagFirstMoveCutoffs = diagTTMoveCutoffs = 0;
         diagLmpPrunes = diagHistoryPrunes = diagFutilityPrunes = 0;
         diagSeePrunes = diagHistoryProtected = 0;
@@ -1213,17 +847,6 @@ void Thread::iterate() {
         if (id != 0 && rootDepth > 1) {
             while (!Stop && Threads[0]->completedDepth < rootDepth - 1)
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        // Consume the latest MCTS root-bandit leader before each AB iteration.
-        // Only the main thread reorders the root list; MCTS publishes an atomic hint.
-        if (id == 0) {
-            const Move mctsMove = mcts_hint_probe(pos.key());
-            if (mctsMove) {
-                auto it = std::find_if(rootMoves.begin(), rootMoves.end(),
-                    [&](const RootMove& rm) { return rm.move == mctsMove; });
-                if (it != rootMoves.end() && it != rootMoves.begin())
-                    std::rotate(rootMoves.begin(), it, it + 1);
-            }
         }
         for (auto& rm : rootMoves) rm.prev = rm.score;
         for (pvIdx = 0; pvIdx < multiPV && !Stop; pvIdx++) {
@@ -1239,14 +862,14 @@ void Thread::iterate() {
             }
             while (true) {
                 Value v = search<true>(alpha, beta, rootDepth, 0, false);
-                std::stable_sort(rootMoves.begin() + pvIdx, rootMoves.end(), [](const RootMove& a, const RootMove& b) { return a.score > b.score || (a.score == b.score && (a.prev > b.prev || (a.prev == b.prev && a.mctsVisits > b.mctsVisits))); });
+                std::stable_sort(rootMoves.begin() + pvIdx, rootMoves.end(), [](const RootMove& a, const RootMove& b) { return a.score > b.score || (a.score == b.score && a.prev > b.prev); });
                 if (Stop) break;
                 if (v <= alpha) { beta = (alpha + beta) / 2; alpha = std::max(v - delta, -INF); }
                 else if (v >= beta) beta = std::min(v + delta, INF);
                 else break;
                 delta += delta / 3 + 5;
             }
-            std::stable_sort(rootMoves.begin(), rootMoves.begin() + pvIdx + 1, [](const RootMove& a, const RootMove& b) { return a.score > b.score || (a.score == b.score && (a.prev > b.prev || (a.prev == b.prev && a.mctsVisits > b.mctsVisits))); });
+            std::stable_sort(rootMoves.begin(), rootMoves.begin() + pvIdx + 1, [](const RootMove& a, const RootMove& b) { return a.score > b.score || (a.score == b.score && a.prev > b.prev); });
             if (id == 0 && (Stop || pvIdx + 1 == multiPV)) print_info(rootDepth);
         }
         if (!Stop) completedDepth = rootDepth;
@@ -1273,8 +896,135 @@ void Thread::iterate() {
 }
 
 // ----------------------------------------------------------------------------
-// StockZero experimental root PUCT.
-// Uses NNUE evaluations as leaf values and normalized heuristic move priors.
-// PUCT guides tree selection; PVS remains the final authority and verifies root moves.
-// This is heuristic-prior PUCT, NOT an AlphaZero learned policy/value network.
-// ----------------------------------------------------------------------------
+
+// ============================================================================
+// Root search driver (Alpha-Beta/PVS only).
+// Kept in the search module alongside the Alpha-Beta worker implementation.
+// ============================================================================
+Position RootPos(8192);
+std::thread SearchThread;
+
+void setup_time(int us) {
+    StartTime = now_ms();
+    UseTime = false;
+    if (LIM.infinite) return;
+    if (LIM.movetime) {
+        UseTime = true;
+        OptimumTime = MaximumTime = std::max<i64>(1, LIM.movetime - OptOverhead);
+        return;
+    }
+    if (LIM.timeGiven) {
+        UseTime = true;
+        i64 mtg = LIM.movestogo ? std::min(LIM.movestogo, 50) : 40;
+        i64 avail = std::max<i64>(1, LIM.time[us] - OptOverhead);
+        OptimumTime = std::min<i64>(avail * 8 / 10,
+            avail / mtg + LIM.inc[us] * 3 / 4);
+        if (OptPonder) OptimumTime += OptimumTime / 4;
+        MaximumTime = std::min<i64>(avail * 8 / 10, OptimumTime * 2);
+        OptimumTime = std::max<i64>(1, std::min(OptimumTime, MaximumTime));
+    }
+}
+
+void start_search() {
+    Stop = false;
+    TT.gen++;
+    TBHits = 0;
+    const int us = RootPos.side;
+    std::vector<RootMove> rms;
+    Move ml[256];
+    const int n = RootPos.gen(ml, GEN_ALL);
+    for (int i = 0; i < n; ++i) {
+        if (!RootPos.legal(ml[i])) continue;
+        if (!LIM.searchmoves.empty() &&
+            std::find(LIM.searchmoves.begin(), LIM.searchmoves.end(), ml[i]) == LIM.searchmoves.end())
+            continue;
+        RootMove rm;
+        rm.move = ml[i];
+        rms.push_back(rm);
+    }
+    if (rms.empty()) {
+        puts("info depth 0 score mate 0");
+        puts("bestmove 0000");
+        fflush(stdout);
+        return;
+    }
+#ifdef USE_FATHOM
+    if (TBLargestPieces && popcount(RootPos.occ()) <= TBLargestPieces && !RootPos.castling()) {
+        unsigned res[TB_MAX_MOVES];
+        unsigned r = tb_probe_root(
+            RootPos.byColor[WHITE], RootPos.byColor[BLACK],
+            RootPos.byType[KING], RootPos.byType[QUEEN],
+            RootPos.byType[ROOK], RootPos.byType[BISHOP],
+            RootPos.byType[KNIGHT], RootPos.byType[PAWN],
+            RootPos.rule50(), 0, RootPos.ep() < 0 ? 0 : RootPos.ep(),
+            us == WHITE, res);
+        if (r != TB_RESULT_FAILED) {
+            const unsigned wdl0 = TB_GET_WDL(res[0]);
+            const unsigned dtz0 = TB_GET_DTZ(res[0]);
+            std::vector<RootMove> keep;
+            for (int i = 0; i < TB_MAX_MOVES && res[i] != TB_RESULT_FAILED; ++i) {
+                if (TB_GET_WDL(res[i]) != wdl0 ||
+                    (wdl0 == TB_WIN && TB_GET_DTZ(res[i]) != dtz0))
+                    continue;
+                const unsigned pr = TB_GET_PROMOTES(res[i]);
+                const int pt = pr == TB_PROMOTES_QUEEN ? QUEEN :
+                    pr == TB_PROMOTES_ROOK ? ROOK :
+                    pr == TB_PROMOTES_BISHOP ? BISHOP :
+                    pr == TB_PROMOTES_KNIGHT ? KNIGHT : 0;
+                for (const auto& rm : rms) {
+                    if (mfrom(rm.move) == (int)TB_GET_FROM(res[i]) &&
+                        mto(rm.move) == (int)TB_GET_TO(res[i]) &&
+                        (mtype(rm.move) == PROMO ? mpromo(rm.move) : 0) == pt)
+                        keep.push_back(rm);
+                }
+            }
+            if (!keep.empty()) {
+                rms = std::move(keep);
+                TBHits += rms.size();
+            }
+        }
+    }
+#endif
+    setup_time(us);
+    SearchComplexity = std::clamp(
+        std::log2((double)rms.size() + 1.0) / 4.0, 0.0, 1.0);
+
+    while ((int)Threads.size() < OptThreads)
+        Threads.emplace_back(new Thread((int)Threads.size()));
+    while ((int)Threads.size() > OptThreads)
+        Threads.pop_back();
+    for (auto& t : Threads) {
+        t->pos.copy_from(RootPos);
+        t->rootMoves = rms;
+        t->nodes = 0;
+        t->localNodes = 0;
+        t->completedDepth = 0;
+    }
+
+    std::vector<std::thread> helpers;
+    for (size_t i = 1; i < Threads.size(); ++i)
+        helpers.emplace_back([i] { Threads[i]->iterate(); });
+    Threads[0]->iterate();
+    while (!Stop && (Pondering || LIM.infinite))
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    Stop = true;
+    for (auto& h : helpers) h.join();
+
+    Thread* best = Threads[0].get();
+    for (auto& t : Threads) {
+        if (t->completedDepth > best->completedDepth &&
+            t->rootMoves[0].score >= best->rootMoves[0].score - 20 &&
+            t->rootMoves[0].score != -INF)
+            best = t.get();
+    }
+    if (best != Threads[0].get())
+        best->print_info(best->completedDepth);
+    const RootMove& rm = best->rootMoves[0];
+    std::string out = "bestmove " + move_str(rm.move);
+    if (rm.pv.size() > 1)
+        out += " ponder " + move_str(rm.pv[1]);
+    if (!QuietSearchOutput) {
+        puts(out.c_str());
+        fflush(stdout);
+    }
+}
