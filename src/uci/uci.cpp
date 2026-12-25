@@ -27,7 +27,8 @@ void set_tune_params(const TuneParams& p) {
 }
 
 bool tune_insufficient_material() {
-    return RootPos.insufficient_material();
+    return !(RootPos.byType[PAWN] | RootPos.byType[ROOK] | RootPos.byType[QUEEN])
+        && popcount(RootPos.byType[KNIGHT] | RootPos.byType[BISHOP]) <= 1;
 }
 
 // Returns the SPSA '+' player's score: 1 win, 0.5 draw, 0 loss.
@@ -41,7 +42,8 @@ double play_tune_game(const TuneParams& plus, const TuneParams& minus,
         if (RootPos.is_draw(ply) || tune_insufficient_material()) return 0.5;
 
         Move legal[256];
-        int count = RootPos.gen(legal, GEN_ALL), legalCount = 0;
+        int count = RootPos.gen(legal, GEN_ALL);
+        int legalCount = 0;
         for (int i = 0; i < count; ++i)
             if (RootPos.legal(legal[i])) legal[legalCount++] = legal[i];
         if (!legalCount) {
@@ -159,19 +161,9 @@ void wait_search() { if (SearchThread.joinable()) SearchThread.join(); }
 
 void init_syzygy() {
 #ifdef USE_FATHOM
-    // Release any previous mapping before changing or disabling the path.
-    tb_free();
-    TBLargestPieces = 0;
-    if (OptSyzPath != "<empty>" && !OptSyzPath.empty()) {
-        if (tb_init(OptSyzPath.c_str())) {
-            TBLargestPieces = TB_LARGEST;
-            printf("info string Syzygy: up to %d-man tablebases\n", TBLargestPieces);
-        } else {
-            puts("info string Syzygy initialization failed");
-        }
-    }
+    if (OptSyzPath != "<empty>" && !OptSyzPath.empty()) { tb_init(OptSyzPath.c_str()); TBLargestPieces = TB_LARGEST; printf("info string Syzygy: up to %d-man tablebases\n", TBLargestPieces); }
 #else
-    if (OptSyzPath != "<empty>" && !OptSyzPath.empty()) puts("info string Syzygy support not compiled in (build with -DUSE_FATHOM)");
+    if (OptSyzPath != "<empty>") puts("info string Syzygy support not compiled in (build with -DUSE_FATHOM)");
 #endif
 }
 
@@ -231,14 +223,6 @@ void load_nnue() {
             "AllowExperimentalNet to false to refuse these nets and fall back to material eval instead.");
     }
     else printf("info string ERROR: could not load NNUE file '%s' (using material eval)\n", OptEvalFile.c_str());
-    // A newly loaded legacy HalfKP net changes the feature weights. Rebuild
-    // every live Position accumulator before any subsequent search uses it.
-    auto refresh_position = [](Position& p) {
-        p.refresh(p.st[p.sp], WHITE);
-        p.refresh(p.st[p.sp], BLACK);
-    };
-    refresh_position(RootPos);
-    for (auto& thread : Threads) refresh_position(thread->pos);
     fflush(stdout);
 }
 
@@ -279,34 +263,26 @@ void uci_loop() {
         std::istringstream is(line);
         is >> tok;
         if (tok == "uci") {
-            puts("id name StockZero experimental 0.1\nid author StockZero project");
-            printf("option name Hash type spin default %d min 1 max 65536\noption name Threads type spin default %d min 1 max 512\n"
+            puts("id name Stock\nid author StockZero project");
+            printf("option name Hash type spin default 64 min 1 max 65536\noption name Threads type spin default 1 min 1 max 512\n"
                 "option name MultiPV type spin default 1 min 1 max 256\noption name Ponder type check default true\noption name AdaptiveTime type check default true\noption name Debug type check default false\n"
                 "option name Move Overhead type spin default 30 min 0 max 5000\noption name EvalFile type string default %s\n"
                 "option name SyzygyPath type string default <empty>\noption name SyzygyProbeDepth type spin default 1 min 1 max 100\n"
                 "option name NullMoveMinMaterial type spin default 1300 min 0 max 8000\n"
-                "option name LMROffset type spin default %d min 0 max 200\n"
-                "option name LMRDivisor type spin default %d min 100 max 500\n"
-                "option name RazorMargin type spin default %d min 100 max 1000\n"
-                "option name ReverseFutilityMargin type spin default %d min 50 max 300\n"
-                "option name ProbCutMargin type spin default %d min 50 max 400\n"
-                "option name FutilityBase type spin default %d min 50 max 300\n"
+                "option name LMROffset type spin default 75 min 0 max 200\n"
+                "option name LMRDivisor type spin default 225 min 100 max 500\n"
+                "option name RazorMargin type spin default 450 min 100 max 1000\n"
+                "option name ReverseFutilityMargin type spin default 130 min 50 max 300\n"
+                "option name ProbCutMargin type spin default 190 min 50 max 400\n"
+                "option name FutilityBase type spin default 140 min 50 max 300\n"
                 "option name AllowExperimentalNet type check default true\n"
-                "option name UseMCTS type check default true\n"
-                "option name AdaptiveMCTS type check default true\n"
-                "option name MCTSSimulations type spin default 256 min 0 max 100000\n"
-                "option name Clear Hash type button\n", OptHash, OptThreads, OptEvalFile.c_str(), OptLMROffset, OptLMRDivisor, OptRazorMargin, OptReverseFutilityMargin, OptProbCutMargin, OptFutilityBase);
-#ifdef USE_LEELA
-#ifdef EMBED_LEELA
-            printf("option name UseLeela type check default false\noption name LeelaFile type string default <embedded>\n");
-#else
-            printf("option name UseLeela type check default false\noption name LeelaFile type string default model.onnx\n");
-#endif
-#endif
+
+
+                "option name Clear Hash type button\n", OptEvalFile.c_str());
             puts("uciok");
         }
         else if (tok == "isready") puts("readyok");
-        else if (tok == "help") puts("info string StockZero: PVS + NNUE with experimental root MCTS; options UseMCTS and MCTSSimulations. Native tuner: tune <iterations> <paired-games-per-iteration> <depth>");
+        else if (tok == "help") puts("info string Stock: independent Alpha-Beta/PVS search with NNUE evaluation. Native tuner: tune <iterations> <paired-games-per-iteration> <depth>");
         else if (tok == "ucinewgame") { wait_search(); TT.clear(); for (auto& t : Threads) t->clear_history(); }
         else if (tok == "setoption") {
             std::string w, name, val;
@@ -321,8 +297,8 @@ void uci_loop() {
             else if (name == "Ponder") OptPonder = val == "true";
             else if (name == "AdaptiveTime") OptAdaptiveTime = val == "true";
             else if (name == "Debug") OptDebug = val == "true";
-            else if (name == "Move Overhead") OptOverhead = std::clamp(I(), 0, 5000);
-            else if (name == "SyzygyProbeDepth") OptSyzProbeDepth = std::clamp(I(), 1, 100);
+            else if (name == "Move Overhead") OptOverhead = I();
+            else if (name == "SyzygyProbeDepth") OptSyzProbeDepth = I();
             else if (name == "NullMoveMinMaterial") OptNullMinMaterial = std::clamp(I(), 0, 8000);
             else if (name == "LMROffset") { OptLMROffset = std::clamp(I(), 0, 200); init_lmr(); }
             else if (name == "LMRDivisor") { OptLMRDivisor = std::clamp(I(), 100, 500); init_lmr(); }
@@ -333,27 +309,6 @@ void uci_loop() {
             else if (name == "SyzygyPath") { OptSyzPath = val; init_syzygy(); }
             else if (name == "EvalFile") { OptEvalFile = val; load_nnue(); }
             else if (name == "AllowExperimentalNet") { OptAllowV16 = val == "true"; load_nnue(); }
-#ifdef USE_LEELA
-            else if (name == "LeelaFile") {
-                LeelaDNN::OptLeelaFile = val;
-                if (LeelaDNN::OptUseLeela) {
-                    if (LeelaDNN::load(LeelaDNN::OptLeelaFile))
-                        printf("info string Leela ONNX loaded: %s\\n", LeelaDNN::OptLeelaFile.c_str());
-                    else printf("info string Leela load failed: %s\\n", LeelaDNN::lastError.c_str());
-                }
-            }
-            else if (name == "UseLeela") {
-                LeelaDNN::OptUseLeela = val == "true";
-                if (LeelaDNN::OptUseLeela) {
-                    if (LeelaDNN::load(LeelaDNN::OptLeelaFile))
-                        printf("info string Leela ONNX loaded: %s\\n", LeelaDNN::OptLeelaFile.c_str());
-                    else printf("info string Leela load failed: %s\\n", LeelaDNN::lastError.c_str());
-                }
-            }
-#endif
-            else if (name == "UseMCTS") OptUseMCTS = val == "true";
-            else if (name == "AdaptiveMCTS") OptAdaptiveMCTS = val == "true";
-            else if (name == "MCTSSimulations") OptMCTSSimulations = std::clamp(I(), 0, 100000);
             else if (name == "Clear Hash") TT.clear();
         }
         else if (tok == "position") {
@@ -410,23 +365,6 @@ void uci_loop() {
         }
         else if (tok == "eval") printf("info string eval (side to move) = %d cp\n", RootPos.evaluate() * 100 / PAWN_CP);
 
-#ifdef USE_LEELA
-        else if (tok == "leelatest") {
-            std::vector<float> policy;
-            float value = 0.0f;
-            if (LeelaDNN::evaluate_position(RootPos, policy, value))
-                printf("info string Leela position inference PASS policy=%zu WDL-value=%+.4f\\n",
-                    policy.size(), value);
-            else {
-                std::vector<int> policyShape, wdlShape;
-                std::vector<float> wdl;
-                if (LeelaDNN::smoke_test(policyShape, wdlShape, wdl))
-                    printf("info string Leela model smoke-test PASS policy=%d WDL=%g,%g,%g (set UseLeela true to test a chess position)\\n",
-                        policyShape.empty() ? 0 : policyShape.back(), wdl[0], wdl[1], wdl[2]);
-                else printf("info string Leela inference FAIL: %s\\n", LeelaDNN::lastError.c_str());
-            }
-        }
-#endif
         else if (tok == "perft") { int d = 1; is >> d; i64 t0 = now_ms(); U64 n = perft(RootPos, d); i64 el = std::max<i64>(1, now_ms() - t0); printf("nodes %llu time %lld nps %lld\n", (unsigned long long)n, (long long)el, (long long)(n * 1000 / el)); }
         else if (tok == "bench") {
             int d = 8; is >> d;
@@ -434,10 +372,8 @@ void uci_loop() {
             i64 t0 = now_ms();
             wait_search();
 
-            // A bench run should measure alpha-beta itself, not root MCTS startup.
-            const bool oldMCTS = OptUseMCTS;
+            // A bench run should measure alpha-beta itself, directly.
             const bool oldQuiet = QuietSearchOutput;
-            OptUseMCTS = false;
             QuietSearchOutput = true;
 
             int positionIndex = 0;
@@ -464,11 +400,10 @@ void uci_loop() {
                     (long long)(positionNodes * 1000 / positionMs));
             }
 
-            OptUseMCTS = oldMCTS;
             QuietSearchOutput = oldQuiet;
 
             const i64 elapsed = std::max<i64>(1, now_ms() - t0);
-            printf("\n===========================\nAlpha-beta depth : %d\nMCTS             : disabled for benchmark\nTotal time (ms)  : %lld\nNodes searched   : %llu\nNodes/second     : %lld\n",
+            printf("\n===========================\nAlpha-beta depth : %d\nSearch            : Alpha-Beta/PVS only\nTotal time (ms)  : %lld\nNodes searched   : %llu\nNodes/second     : %lld\n",
                 d, (long long)elapsed, (unsigned long long)total,
                 (long long)(total * 1000 / elapsed));
         }
