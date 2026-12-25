@@ -1,28 +1,42 @@
-# STOCK — Independent Alpha-Beta UCI engine
+# Stock — Independent Alpha-Beta UCI engine
 
-## Target
-- Executable: `stock.exe`
-- UCI identity: `Stock`
-- Search: Alpha-Beta / PVS, with Stock-owned pruning, move ordering, history, and transposition data.
-- Evaluation: Stock-owned NNUE loader and evaluation.
-- Build: Stock-only build scripts and generated artifacts.
+## Architecture
 
-## Independence requirements
-Stock must not compile or link Zero's MCTS, PUCT, policy/value network, training code, or Zero-specific UCI options. It must build and run without any Zero source files or model files.
+Stock is a standalone chess engine:
+- Search: Alpha-Beta / PVS only.
+- Evaluation: Stock-owned NNUE.
+- Search state: Stock-owned transposition table, histories, pruning, reductions, and move ordering.
+- No MCTS, PUCT, Zero policy/value network, or Leela runtime is compiled into Stock.
+- Zero remains on its separate `zero` branch and is not modified by Stock builds.
 
-## Current repository status
+## Build on Windows (MSYS2 UCRT64)
 
-**Not yet an independent executable.** The current branch still contains combined-engine code:
-- `src/search/search.cpp` contains MCTS hint tables and MCTS-related move-ordering hooks.
-- `src/search/mcts.cpp` is still included by the amalgamation build.
-- `src/uci/uci.cpp` still exposes MCTS options and combined-engine commands.
-- The current entry point and build target still produce the combined `engine.exe`.
+From the repository root:
 
-These dependencies must be removed from Stock's source/build path before adding a Stock-only build script. Do not treat `fullmake.bat` as a Stock-only build.
+```bat
+fullmake-stock.bat
+```
 
-## Acceptance tests
-1. Clean build creates only `stock.exe`.
-2. UCI reports `id name Stock`.
-3. `uci`, `isready`, `position`, `go depth`, and `quit` work.
-4. Source/build dependency scan finds no MCTS, PUCT, Zero network, or Zero trainer dependency.
-5. Perft and Stock search regression tests pass.
+This runs the PGO build with embedded NNUE and Syzygy support and produces `stock.exe`.
+
+For a normal build:
+
+```sh
+make clean
+make EMBED=1 FATHOM=1
+```
+
+The generated executable is `stock.exe` on Windows and `stock` on Linux.
+
+## UCI identity and options
+
+UCI identifies the engine as `Stock`. Its options cover Hash, Threads, MultiPV, Ponder, time management, NNUE selection, search tuning, and Syzygy. There are no MCTS/PUCT options.
+
+## Validation still required
+
+After building, run:
+1. `uci` and confirm `id name Stock`.
+2. `isready` and confirm `readyok`.
+3. `position startpos` followed by `go depth 13`.
+4. `position startpos` followed by `perft 3`; expected count: `8902`.
+5. Confirm search output contains no PUCT, MCTS, or Leela messages.
