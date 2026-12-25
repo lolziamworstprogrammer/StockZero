@@ -1145,25 +1145,22 @@ struct TTable {
         }
         return false;
     }
-    void store(Cl& c, U64 key, Value v, Value ev, int depth, int bound, bool pv, Move m, int ply, bool mctsStore = false) {
+    void store(Cl& c, U64 key, Value v, Value ev, int depth, int bound, bool pv, Move m, int ply) {
         E* rep = nullptr; int repScore = 1 << 30; U64 old = 0; bool same = false;
         for (int i = 0; i < 4; i++) {
             U64 d = c.e[i].d.load(std::memory_order_relaxed), k = c.e[i].k.load(std::memory_order_relaxed);
-            if (!d && !k) { rep = &c.e[i]; if (mctsStore) repScore = -1; break; }
+            if (!d && !k) { rep = &c.e[i]; break; }
             if ((k ^ d) == key) { rep = &c.e[i]; same = true; old = d; break; }
             int age = ((int)(gen & 31) - (int)(d >> 59) + 32) & 31;
             const int depth = (int)((d >> 48) & 255);
             const int flags = (int)((d >> 56) & 7);
             // Keep deep, exact and PV entries longer; age still dominates stale data.
             const int s = depth - 8 * age
-                + (((flags & 3) == B_EXACT) ? 4 : 0)
+                + ((flags & B_EXACT) ? 4 : 0)
                 + ((flags & 4) ? 2 : 0);
             if (s < repScore) { repScore = s; rep = &c.e[i]; }
         }
-        if (mctsStore && !same && repScore != -1) return;
         if (same) {
-            const int oldDepth = (int)((old >> 48) & 255);
-            if (mctsStore && oldDepth > 0) return;
             if (!m) m = (Move)old;
             // A qsearch or in-check store may not have a fresh static eval.
             // Preserve the existing eval instead of erasing a useful TT value.
@@ -1193,8 +1190,7 @@ struct Limits {
 };
 Limits LIM;
 std::atomic<bool> Stop{ false }, Pondering{ false };
-std::atomic<i64> StartTime{0};
-i64 OptimumTime, MaximumTime;
+i64 StartTime, OptimumTime, MaximumTime;
 bool UseTime = false;
 int OptHash = 64, OptThreads = 1, OptMultiPV = 1, OptOverhead = 30, OptSyzProbeDepth = 1;
 bool OptPonder = true;
@@ -1205,19 +1201,16 @@ std::atomic<double> EvalInstability{ 0.0 };
 Value PreviousRootEval = 0;
 bool HasPreviousRootEval = false;
 bool QuietSearchOutput = false; // suppress per-move UCI output during native SPSA self-play
-bool OptUseMCTS = true;
-bool OptAdaptiveMCTS = true;
-int OptMCTSSimulations = 256;
 int OptNullMinMaterial = 1300;   // null move is off when the mover has less non-pawn material than this (endgames)
 int LMR[64][64];
 
 // Search-tuning parameters. Defaults preserve the original search behavior.
-int OptLMROffset = 110;           // aggressive LMR baseline: 1.10
-int OptLMRDivisor = 185;          // aggressive LMR divisor: 1.85
-int OptRazorMargin = 380;
-int OptReverseFutilityMargin = 105;
-int OptProbCutMargin = 160;
-int OptFutilityBase = 110;
+int OptLMROffset = 80;            // hundredths: original 0.75
+int OptLMRDivisor = 225;          // hundredths: original 2.25
+int OptRazorMargin = 450;
+int OptReverseFutilityMargin = 130;
+int OptProbCutMargin = 190;
+int OptFutilityBase = 140;
 
 void init_lmr() {
     const double offset = OptLMROffset / 100.0;
@@ -1230,7 +1223,7 @@ void init_lmr() {
     }
 }
 std::string ExeDir;
-std::string OptSyzPath = "<empty>", OptEvalFile = "nn-baff1ede1f90.nnue";   // default embedded SF16.1 small net; its feature accumulators are currently rebuilt per evaluation
+std::string OptSyzPath = "<empty>", OptEvalFile = "nn-baff1ede1f90.nnue";   // back to the fast (SIMD, incremental) net by default; set EvalFile yourself to use the SF16.1 or v16 nets, with the speed trade-off noted in the README
 std::atomic<U64> TBHits{ 0 };
 int TBLargestPieces = 0;
 
