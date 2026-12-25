@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ENGINE="${1:-./engine}"
+ENGINE="${1:-./stock}"
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
 
@@ -27,8 +27,9 @@ grep -Eq '^bestmove [a-h][1-8][a-h][1-8][qrbn]?$' "$tmp"
 
 # UCI must print all advertised numeric/string defaults in the right slots.
 printf 'uci\nquit\n' | "$ENGINE" >"$tmp"
+grep -Fq 'id name Stock' "$tmp"
 grep -Fq 'option name Hash type spin default 64 ' "$tmp"
 grep -Fq 'option name Threads type spin default 1 ' "$tmp"
 grep -Fq 'option name EvalFile type string default <embedded>' "$tmp"
 
-echo "StockZero regression checks passed."
+echo "Stock Alpha-Beta regression checks passed."
