@@ -35,9 +35,6 @@ endif
 
 all: stock
 
-# Compatibility alias: `make engine` also builds the Stock executable.
-engine: stock
-
 .PHONY: FORCE
 FORCE:
 
@@ -52,10 +49,10 @@ stock: $(SRC) $(OBJ)
 
 pgo:
 	$(MAKE) clean
-	$(MAKE) engine CXXFLAGS="$(CXXFLAGS) -fprofile-generate" LDFLAGS="$(LDFLAGS) -fprofile-generate"
+	$(MAKE) stock CXXFLAGS="$(CXXFLAGS) -fprofile-generate" LDFLAGS="$(LDFLAGS) -fprofile-generate"
 	./stock$(EXE) bench 13
 	rm -f stock$(EXE)
-	$(MAKE) engine CXXFLAGS="$(CXXFLAGS) -fprofile-use -fprofile-correction" LDFLAGS="$(LDFLAGS) -fprofile-use"
+	$(MAKE) stock CXXFLAGS="$(CXXFLAGS) -fprofile-use -fprofile-correction" LDFLAGS="$(LDFLAGS) -fprofile-use"
 	rm -f *.gcda
 
 clean:
