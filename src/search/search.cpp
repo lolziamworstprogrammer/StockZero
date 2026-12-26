@@ -811,8 +811,6 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
             // Volatile positions and forcing moves deserve more protection.
             if (EvalInstability.load(std::memory_order_relaxed) > 0.55 && quiet)
                 r -= 1;
-            if (givesCheck)
-                r -= 1;
             if (moveCount == 2 && PV)
                 r--;
             if (ttMove == m)
