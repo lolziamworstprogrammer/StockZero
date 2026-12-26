@@ -654,7 +654,7 @@ int Position::gen_pawns(Move* ml, int n, bool wantCaps, bool wantQuiets, U64 tgt
     return n;
 }
 
-// GEN_CAPS: captures, ep, queen promotions.  GEN_QUIETS: non-captures, castling, under-promotions.
+// GEN_CAPS: captures, en passant, and capture promotions. GEN_QUIETS: non-captures, castling, and quiet promotions.
 // When in check every call returns the (complete) set of evasions.
 int Position::gen(Move* ml, int mode) const {
     int n = 0, us = side, them = us ^ 1;
