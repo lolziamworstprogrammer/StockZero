@@ -630,9 +630,18 @@ int Position::gen_pawns(Move* ml, int n, bool wantCaps, bool wantQuiets, U64 tgt
     if (on7) {
         U64 push = sh(on7, up) & empty & tgt, l = sh(on7 & notA, capL) & enemies & tgt, r = sh(on7 & notH, capR) & enemies & tgt;
         auto promo = [&](int f, int t) {
-            if (wantCaps) ml[n++] = mk(f, t, PROMO, 3);
-            if (wantQuiets) { ml[n++] = mk(f, t, PROMO, 2); ml[n++] = mk(f, t, PROMO, 1); ml[n++] = mk(f, t, PROMO, 0); }
-            };
+            // Promotions belong to the capture or quiet stream according to
+            // the destination square. Emit all four promotion choices in
+            // that stream; otherwise GEN_CAPS silently loses capture
+            // underpromotions during interior search and quiescence.
+            const bool isCapture = (enemies & bb(t)) != 0;
+            if (isCapture ? wantCaps : wantQuiets) {
+                ml[n++] = mk(f, t, PROMO, 3); // queen
+                ml[n++] = mk(f, t, PROMO, 2); // rook
+                ml[n++] = mk(f, t, PROMO, 1); // bishop
+                ml[n++] = mk(f, t, PROMO, 0); // knight
+            }
+        };
         while (push) { int t = pop_lsb(push); promo(t - up, t); }
         while (l) { int t = pop_lsb(l); promo(t - capL, t); }
         while (r) { int t = pop_lsb(r); promo(t - capR, t); }
