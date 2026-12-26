@@ -311,13 +311,25 @@ Move MovePicker::next(bool skipQuiets) {
         for (int i = 0; i < end; i++) {
             Move m = ml[i];
 
-            if (pos.is_capture(m))
-                sc[i] = 1000000 + capture_score(m);
+            if (pos.is_capture(m)) {
+                // In check, don't blindly put every capture ahead of every
+                // blocking/quiet evasion. SEE separates sound captures from
+                // losing ones, just as in the normal staged picker.
+                const int cs = capture_score(m);
+                sc[i] = (pos.see_ge(m, 0) ? 1000000 : -1000000) + cs;
+            }
+            else if (mtype(m) == PROMO) {
+                // Promotions are forcing evasions and should not be buried
+                // beneath ordinary quiet moves by the history penalty.
+                sc[i] = 500000 + PieceValue[mpromo(m)] * 16;
+            }
             else
                 sc[i] = quiet_score(m);
         }
         stage = EVASION; break;
     case EVASION:
+        // Ordering: TT -> SEE-safe captures -> promotions -> quiet evasions
+        // -> SEE-losing captures. Keep every legal evasion available.
         while (cur < end) { Move m = pick(); if (m != tt) return m; }
         stage = DONE; break;
     case QC_INIT:
