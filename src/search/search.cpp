@@ -44,6 +44,9 @@ struct Thread {
     std::vector<RootMove> rootMoves;
     int16_t hist[2][64][64];
     int16_t capHist[16][64][7];
+    // Short-horizon history helps distinguish quiet moves at shallow plies.
+    int16_t lowPlyHist[4][2][64][64];
+    // Continuation history is indexed by the previous move's piece/destination.
     int16_t cont[16][64][16][64];
     Move counter[16][64];
     Stack stackArr[MAX_PLY + 8];
@@ -53,7 +56,13 @@ struct Thread {
     int nmpMinPly = 0;
 
     Thread(int i) : id(i), pos(1024) { clear_history(); }
-    void clear_history() { memset(hist, 0, sizeof hist); memset(capHist, 0, sizeof capHist); memset(cont, 0, sizeof cont); memset(counter, 0, sizeof counter); }
+    void clear_history() {
+        memset(hist, 0, sizeof hist);
+        memset(capHist, 0, sizeof capHist);
+        memset(lowPlyHist, 0, sizeof lowPlyHist);
+        memset(cont, 0, sizeof cont);
+        memset(counter, 0, sizeof counter);
+    }
 
 
     int captureHistory[2][6][64][6] = {};
@@ -99,6 +108,9 @@ struct MovePicker {
     int sc[256];
     bool useCont1 = false;
     bool useCont2 = false;
+    bool useCont3 = false;
+    bool useCont4 = false;
+    bool useCont6 = false;
 
     MovePicker(Thread& t, int p, Move ttMove, bool qsearch);
     int quiet_score(Move m) const;
@@ -125,11 +137,6 @@ struct MovePicker {
 };
 
 MovePicker::MovePicker(Thread& t, int p, Move ttMove, bool qsearch) : th(t), pos(t.pos), ply(p), qs(qsearch) {
-    int cont1Piece = -1;
-    int cont2Piece = -1;
-    int cont1To = -1;
-    int cont2To = -1;
-
     inCheck = pos.in_check();
     if (ttMove && pos.pseudo_legal(ttMove) && (!qs || inCheck || (mtype(ttMove) == PROMO ? mpromo(ttMove) == QUEEN : pos.is_capture(ttMove)))) tt = ttMove;
     stage = TT;
@@ -144,6 +151,15 @@ MovePicker::MovePicker(Thread& t, int p, Move ttMove, bool qsearch) : th(t), pos
     useCont2 = ply >= 2 &&
         th.ss[ply - 2].cur &&
         th.ss[ply - 2].cur != NULLMV;
+    useCont3 = ply >= 3 &&
+        th.ss[ply - 3].cur &&
+        th.ss[ply - 3].cur != NULLMV;
+    useCont4 = ply >= 4 &&
+        th.ss[ply - 4].cur &&
+        th.ss[ply - 4].cur != NULLMV;
+    useCont6 = ply >= 6 &&
+        th.ss[ply - 6].cur &&
+        th.ss[ply - 6].cur != NULLMV;
 }
 int MovePicker::capture_score(Move m) const {
     int from = mfrom(m);
@@ -207,6 +223,18 @@ int MovePicker::quiet_score(Move m) const {
 
     if (useCont2)
         s += th.ss[ply - 2].cont[pc][t];
+
+    if (useCont3)
+        s += th.ss[ply - 3].cont[pc][t] / 2;
+
+    if (useCont4)
+        s += th.ss[ply - 4].cont[pc][t] / 2;
+
+    if (useCont6)
+        s += th.ss[ply - 6].cont[pc][t] / 2;
+
+    if (ply < 4)
+        s += th.lowPlyHist[ply][pos.side][f][t];
 
     if (mtype(m) == PROMO)
         s -= 20000;
@@ -394,8 +422,10 @@ void update_capture_history(
 void Thread::update_stats(Move best, int depth, int ply, Move* quiets, int nq, Move* caps, int nc) {
     int us = pos.side, bonus = std::min(180 * depth - 100, 1600);
     auto updCont = [&](int pc, int to, int b) {
-        for (int k : {1, 2}) if (ply >= k && ss[ply - k].cur && ss[ply - k].cur != NULLMV) upd(ss[ply - k].cont[pc][to], b);
-        };
+        for (int k : {1, 2, 3, 4, 6})
+            if (ply >= k && ss[ply - k].cur && ss[ply - k].cur != NULLMV)
+                upd(ss[ply - k].cont[pc][to], k <= 2 ? b : b / 2);
+    };
     bool isCapture = pos.is_capture(best);
 
     if (!isCapture && mtype(best) != PROMO) {
@@ -412,11 +442,15 @@ void Thread::update_stats(Move best, int depth, int ply, Move* quiets, int nq, M
 
         upd(hist[us][mfrom(best)][mto(best)], bonus);
         updCont(pos.board[mfrom(best)], mto(best), bonus);
+        if (ply < 4)
+            upd(lowPlyHist[ply][us][mfrom(best)][mto(best)], bonus);
 
         for (int i = 0; i < nq; i++) {
             Move q = quiets[i];
             upd(hist[us][mfrom(q)][mto(q)], -bonus);
             updCont(pos.board[mfrom(q)], mto(q), -bonus);
+            if (ply < 4)
+                upd(lowPlyHist[ply][us][mfrom(q)][mto(q)], -bonus);
         }
     }
     else if (isCapture) {
@@ -652,7 +686,7 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
         bool givesCheck = pos.gives_check(m);
         int newDepth = depth - 1;
         int r0 = LMR[std::min(depth, 63)][std::min(moveCount, 63)];
-        int histScore = quiet ? hist[us][f][t] + (ply >= 1 && ss[ply - 1].cur && ss[ply - 1].cur != NULLMV ? ss[ply - 1].cont[pc][t] : 0) : 0;
+        int histScore = quiet ? mp.quiet_score(m) : 0;
 
         // Never prune legal evasions: a quiet or losing-looking move may be the only way out of check.
         if (!root && !inCheck && best > -TBWIN_IN_MAX && pos.has_nonpawn(us)) {
